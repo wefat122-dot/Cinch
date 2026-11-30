@@ -92,16 +92,18 @@ struct MainView: View {
                     .frame(width: 72, alignment: .trailing)
             }
 
-            Button {
-                model.start()
-            } label: {
-                Text("开始转码（\(model.files.count) 个文件）")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+            HStack(spacing: 10) {
+                Button {
+                    if model.isRunning { model.cancel() } else { model.start() }
+                } label: {
+                    Text(primaryButtonLabel)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.isRunning && !model.hasStartableFiles)
             }
-            .controlSize(.large)
-            .buttonStyle(.borderedProminent)
-            .disabled(model.files.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -110,6 +112,15 @@ struct MainView: View {
     private var formattedTargetSize: String {
         let gb = Double(model.targetSizeMB) / 1024.0
         return String(format: "%.1f GB", gb)
+    }
+
+    private var primaryButtonLabel: String {
+        if model.isRunning { return "取消转码" }
+        let ready = model.files.filter {
+            if case .ready = $0.state { return true }
+            return false
+        }.count
+        return "开始转码（\(ready) 个文件）"
     }
 }
 
@@ -121,6 +132,17 @@ final class MainViewModel: ObservableObject {
     @Published var outputDirectory: String = ""
     @Published var outputNameTemplate: String = "{name}.transcoded"
     @Published var preAnalysisDepth: String = PreAnalysisDepth.medium.rawValue
+    @Published private(set) var isRunning = false
+
+    private var runTask: Task<Void, Never>?
+    private let notifier = SystemNotifier()
+
+    var hasStartableFiles: Bool {
+        files.contains {
+            if case .ready = $0.state { return true }
+            return false
+        }
+    }
 
     func addFiles(_ urls: [URL]) {
         let newFiles = urls.map { url in
@@ -158,18 +180,69 @@ final class MainViewModel: ObservableObject {
     }
 
     func start() {
-        guard !files.isEmpty else { return }
-        for file in files where file.metadata != nil {
-            let out = Self.outputURL(for: file)
-            let job = TranscodeJob(
-                input: file, outputURL: out,
-                tier: tier, targetSizeMB: targetSizeMB,
-                audioPlan: file.audioPlan,
-                subtitlePlan: file.subtitlePlan
-            )
-            TranscodeQueue.shared.enqueue(job)
+        guard runTask == nil, !files.isEmpty else { return }
+        isRunning = true
+        let selectedTier = tier
+        let sizeMB = targetSizeMB
+        runTask = Task { [weak self] in
+            guard let self else { return }
+            for i in self.files.indices {
+                if Task.isCancelled { break }
+                guard self.files[i].metadata != nil,
+                      case .ready = self.files[i].state else {
+                    continue
+                }
+                await self.runOne(at: i, tier: selectedTier, targetSizeMB: sizeMB)
+            }
+            await MainActor.run {
+                self.isRunning = false
+                self.runTask = nil
+            }
         }
-        TranscodeQueue.shared.start()
+    }
+
+    func cancel() {
+        runTask?.cancel()
+        runTask = nil
+        isRunning = false
+    }
+
+    private func runOne(at index: Int, tier: EncoderTier, targetSizeMB: Int) async {
+        let file = files[index]
+        let outputURL = Self.outputURL(for: file)
+        let job = TranscodeJob(
+            input: file, outputURL: outputURL,
+            tier: tier, targetSizeMB: targetSizeMB,
+            audioPlan: file.audioPlan,
+            subtitlePlan: file.subtitlePlan
+        )
+        let encoder: any Encoder = tier == .precise
+            ? SoftwareEncoder()
+            : VideoToolboxFFmpegEncoder()
+        let session = TranscodeSession(encoder: encoder)
+
+        let jobID = file.id
+        files[index].state = .encoding(progress: 0)
+
+        do {
+            let output = try await session.run(job: job) { [weak self] progress in
+                Task { @MainActor in
+                    guard let self,
+                          let i = self.files.firstIndex(where: { $0.id == jobID }) else { return }
+                    self.files[i].state = .encoding(progress: progress.fraction)
+                }
+            }
+            if let i = files.firstIndex(where: { $0.id == jobID }) {
+                files[i].state = .completed(output: output)
+                notifier.didComplete(job: job)
+            }
+        } catch {
+            let err = error as? TranscodeError ?? .unknown
+            if let i = files.firstIndex(where: { $0.id == jobID }) {
+                files[i].state = .failed(err)
+                notifier.didFail(job: job, error: err)
+            }
+        }
     }
 
     private static func outputURL(for file: MediaFile) -> URL {
@@ -177,20 +250,6 @@ final class MainViewModel: ObservableObject {
             .deletingPathExtension()
             .appendingPathExtension("transcoded.mp4")
     }
-}
-
-extension TranscodeQueue {
-    static let shared: TranscodeQueue = {
-        TranscodeQueue(
-            sessionFactory: { job in
-                let encoder: any Encoder = job.tier == .precise
-                    ? SoftwareEncoder()
-                    : VideoToolboxFFmpegEncoder()
-                return TranscodeSession(encoder: encoder)
-            },
-            notifier: SystemNotifier()
-        )
-    }()
 }
 
 #Preview("Empty") {
