@@ -16,74 +16,67 @@ struct ComplexityCurve: Hashable, Sendable {
     static let empty = ComplexityCurve(samples: [], sceneChanges: [], avgComplexity: 0, peakComplexity: 0)
 }
 
-/// Scans a source with ffmpeg + signalstats to score per-second visual complexity.
-///
-/// Proxy heuristic in v1: use ffmpeg `signalstats`'s YDIF and scene-detect values from
-/// `select='gt(scene,T)'` and compute a smoothed score. Higher = more detail or motion.
+/// Samples motion, luminance entropy and cuts on a low-resolution analysis stream.
 enum PreAnalyzer {
-    /// Parse ffmpeg metadata output of the form:
-    ///     frame:0    pts:0       pts_time:0
-    ///     lavfi.signalstats.YDIF=12.5
-    ///     lavfi.scene_score=0.00
-    /// into a `ComplexityCurve`. The actual ffmpeg subprocess invocation is handled by callers;
-    /// this static parse function is the testable kernel.
     static func parseMetadataLog(
         _ text: String,
         duration: TimeInterval,
         sceneThreshold: Double = 0.2
     ) -> ComplexityCurve {
-        var samples: [ComplexitySample] = []
+        var buckets: [Int: [Double]] = [:]
         var sceneChanges: [TimeInterval] = []
-        var currentTime: TimeInterval = 0
-        var currentYDIF: Double? = nil
-        var currentScene: Double? = nil
+        var timestamp: Double?
+        var difference: Double?
+        var entropy = 0.0
+        var scene = 0.0
 
         func flush() {
-            guard let ydif = currentYDIF else { return }
-            let scene = currentScene ?? 0
-            // Normalize: YDIF rarely exceeds 50 in practice; scene score is 0–1.
-            let motion = min(1.0, ydif / 30.0)
-            let complexity = min(1.0, motion * 0.6 + scene * 0.4)
-            samples.append(.init(timestamp: currentTime, complexity: complexity))
-            if scene >= sceneThreshold { sceneChanges.append(currentTime) }
-            currentYDIF = nil
-            currentScene = nil
+            guard let timestamp, let difference, timestamp >= 0, timestamp < duration else { return }
+            let isCut = scene >= sceneThreshold
+            if isCut { sceneChanges.append(timestamp) }
+            // Limit the influence of cuts. Entropy keeps static texture in the budget
+            // even when the average difference between consecutive frames is small.
+            let motion = min(1, max(0, difference) / 24)
+            let texture = min(1, max(0, entropy))
+            let score = min(1, 0.15 + 0.45 * motion + 0.55 * texture + (isCut ? 0.40 : 0))
+            buckets[Int(timestamp), default: []].append(score)
         }
 
-        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            if let ptsRange = line.range(of: "pts_time:") {
+        for line in text.split(whereSeparator: \.isNewline) {
+            if let marker = line.range(of: "pts_time:") {
                 flush()
-                let tail = line[ptsRange.upperBound...]
-                let spec = tail.prefix { $0.isNumber || $0 == "." }
-                currentTime = Double(spec) ?? currentTime
-            } else if let eq = line.range(of: "lavfi.signalstats.YDIF="),
-                      let value = Double(line[eq.upperBound...]) {
-                currentYDIF = value
-            } else if let eq = line.range(of: "lavfi.scene_score="),
-                      let value = Double(line[eq.upperBound...]) {
-                currentScene = value
+                timestamp = line[marker.upperBound...].split(whereSeparator: \.isWhitespace).first.flatMap { Double($0) }
+                difference = nil
+                entropy = 0
+                scene = 0
+            } else {
+                let pair = line.split(separator: "=", maxSplits: 1)
+                guard pair.count == 2, let value = Double(pair[1]), value.isFinite else { continue }
+                switch pair[0] {
+                case "lavfi.signalstats.YDIF": difference = value
+                case "lavfi.entropy.normalized_entropy.normal.Y": entropy = value
+                case "lavfi.scd.score": scene = value / 100
+                case "lavfi.scene_score": scene = value
+                default: break
+                }
             }
         }
         flush()
 
-        if samples.isEmpty {
-            return .empty
+        let samples = buckets.keys.sorted().compactMap { second -> ComplexitySample? in
+            guard let scores = buckets[second], let peak = scores.max() else { return nil }
+            let mean = scores.reduce(0, +) / Double(scores.count)
+            return .init(timestamp: Double(second), complexity: 0.75 * mean + 0.25 * peak)
         }
-        let total = samples.reduce(0.0) { $0 + $1.complexity }
-        let avg = total / Double(samples.count)
-        let peak = samples.map(\.complexity).max() ?? 0
-
-        _ = duration // reserved for future resampling to a uniform grid
+        guard let peak = samples.map(\.complexity).max() else { return .empty }
         return ComplexityCurve(
             samples: samples,
             sceneChanges: sceneChanges,
-            avgComplexity: avg,
+            avgComplexity: samples.reduce(0) { $0 + $1.complexity } / Double(samples.count),
             peakComplexity: peak
         )
     }
 
-    /// Scans the given url via ffmpeg. Requires the embedded ffmpeg binary.
-    /// `onProgress` fires with (fraction, fps, timeCode) as ffmpeg reports progress.
     static func scan(
         url: URL,
         duration: TimeInterval,
@@ -91,31 +84,32 @@ enum PreAnalyzer {
         ffmpegURL: URL? = nil,
         onProgress: (@Sendable (Double, Double?, String?) -> Void)? = nil
     ) async throws -> ComplexityCurve {
+        let logURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cinch-analysis-\(UUID().uuidString).log")
+        try Data().write(to: logURL)
+        defer { try? FileManager.default.removeItem(at: logURL) }
+        let log = try FileHandle(forWritingTo: logURL)
+        defer { try? log.close() }
+
         let args = [
-            "-nostdin", "-hide_banner",
-            "-i", url.path,
-            "-vf", "select='gt(scene,\(sceneThreshold))',signalstats,metadata=mode=print:file=-",
+            "-nostdin", "-hide_banner", "-i", url.path, "-map", "0:v:0",
+            "-vf", "setpts=PTS-STARTPTS,fps=4,scale=640:-2,format=yuv420p,scdet,signalstats,entropy,metadata=mode=print:file=-",
             "-an", "-sn", "-f", "null", "-"
         ]
-
-        let collector = MetadataCollector()
         let parser = FFmpegProgressParser(totalDuration: duration)
         try await FFmpegProcess.run(
             arguments: args,
             ffmpegURL: ffmpegURL,
+            standardOutput: log,
             onStderrChunk: { chunk in
-                Task { await collector.append(chunk) }
                 parser.append(chunk)
                 onProgress?(parser.fractionComplete, parser.fps, parser.timeCode)
             }
         )
-        let text = await collector.text()
-        return parseMetadataLog(text, duration: duration, sceneThreshold: sceneThreshold)
+        return try parseMetadataLog(
+            String(contentsOf: logURL, encoding: .utf8),
+            duration: duration,
+            sceneThreshold: sceneThreshold
+        )
     }
-}
-
-private actor MetadataCollector {
-    private var buffer = Data()
-    func append(_ chunk: Data) { buffer.append(chunk) }
-    func text() -> String { String(data: buffer, encoding: .utf8) ?? "" }
 }
