@@ -20,7 +20,8 @@ enum X265Options {
         hdr10: HDR10Metadata?,
         colorPrimaries: String? = "bt2020",
         colorTransfer: String? = "smpte2084",
-        colorMatrix: String? = "bt2020nc"
+        colorMatrix: String? = "bt2020nc",
+        frameRate: Double? = nil
     ) -> String {
         var parts: [String] = []
         parts.append("pass=\(pass)")
@@ -28,6 +29,10 @@ enum X265Options {
         parts.append("bitrate=\(curve.avgBitrate / 1000)")               // x265 expects kbps
         parts.append("vbv-maxrate=\(curve.vbvMaxrate / 1000)")
         parts.append("vbv-bufsize=\(curve.vbvBufsize / 1000)")
+
+        if let frameRate, let zones = bitrateZones(curve: curve, frameRate: frameRate) {
+            parts.append("zones=\(zones)")
+        }
 
         if let hdr10 {
             parts.append("hdr10=1")
@@ -53,6 +58,20 @@ enum X265Options {
         return parts.joined(separator: ":")
     }
 
+    private static func bitrateZones(curve: BitrateCurve, frameRate: Double) -> String? {
+        guard frameRate.isFinite, frameRate > 0, curve.avgBitrate > 0,
+              curve.segments.count > 1 else { return nil }
+        let zones = curve.segments.compactMap { segment -> String? in
+            let firstFrame = Int((segment.start * frameRate).rounded())
+            let endFrame = Int((segment.end * frameRate).rounded())
+            guard endFrame > firstFrame else { return nil }
+            let factor = Double(segment.bitrate) / Double(curve.avgBitrate)
+            let weight = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), factor)
+            return "\(firstFrame),\(endFrame - 1),b=\(weight)"
+        }
+        return zones.isEmpty ? nil : zones.joined(separator: "/")
+    }
+
     /// The ffmpeg command-line pieces that wrap the x265 params above.
     static func ffmpegArguments(
         inputURL: URL,
@@ -62,6 +81,7 @@ enum X265Options {
         preset: Preset = .slow,
         pixelFormat: String = "yuv420p10le",
         scaleFilter: String? = nil,
+        frameRate: Double? = nil,
         x265Params: String
     ) -> [String] {
         var args: [String] = [
@@ -74,6 +94,7 @@ enum X265Options {
             "-x265-params", x265Params,
             "-an", "-sn"
         ]
+        if let frameRate { args.append(contentsOf: ["-r", String(frameRate)]) }
         if let scaleFilter { args.append(contentsOf: ["-vf", scaleFilter]) }
         if pass == 1 {
             args.append(contentsOf: ["-f", "null", "/dev/null"])

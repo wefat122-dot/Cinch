@@ -66,8 +66,8 @@ enum BitrateBudget {
         var rawSegments: [(start: TimeInterval, end: TimeInterval, complexity: Double)] = []
         let sorted = curve.samples.sorted { $0.timestamp < $1.timestamp }
         for (i, sample) in sorted.enumerated() {
-            let start = sample.timestamp
-            let end = i + 1 < sorted.count ? sorted[i + 1].timestamp : duration
+            let start = i == 0 ? 0 : sample.timestamp
+            let end = min(duration, i + 1 < sorted.count ? sorted[i + 1].timestamp : duration)
             if end > start {
                 rawSegments.append((start, end, sample.complexity))
             }
@@ -76,38 +76,22 @@ enum BitrateBudget {
             return [BitrateSegment(start: 0, end: duration, bitrate: avgBitrate)]
         }
 
-        // First pass: weight by complexity relative to mean, clamp to [min, max].
-        let mean = curve.avgComplexity
-        var proposed: [Int] = rawSegments.map { seg in
-            let ratio = mean > 0 ? seg.complexity / mean : 1.0
-            let unclamped = Double(avgBitrate) * ratio
-            return max(minBitrate, min(maxBitrate, Int(unclamped)))
+        // Solve the duration-weighted budget with the limits applied to every
+        // iteration, so saturation doesn't push leftover bits into the last shot.
+        let weights = rawSegments.map { max(0.05, $0.complexity) }
+        func rate(weight: Double, scale: Double) -> Double {
+            min(Double(maxBitrate), max(Double(minBitrate), weight * scale))
         }
-
-        // Second pass: renormalize so Σ(bitrate × dt) ≈ targetVideoBits.
-        let proposedTotal = zip(proposed, rawSegments).reduce(0.0) { sum, pair in
-            sum + Double(pair.0) * (pair.1.end - pair.1.start)
-        }
-        if proposedTotal > 0 {
-            let scale = Double(targetVideoBits) / proposedTotal
-            for i in proposed.indices {
-                let scaled = Int(Double(proposed[i]) * scale)
-                proposed[i] = max(minBitrate, min(maxBitrate, scaled))
+        var lower = 0.0
+        var upper = Double(maxBitrate) / (weights.min() ?? 1)
+        for _ in 0..<36 {
+            let scale = (lower + upper) / 2
+            let bits = zip(rawSegments, weights).reduce(0.0) { sum, pair in
+                sum + (pair.0.end - pair.0.start) * rate(weight: pair.1, scale: scale)
             }
+            if bits < Double(targetVideoBits) { lower = scale } else { upper = scale }
         }
-
-        // Residual on the last segment so Σ(bitrate × dt) exactly equals target (within clamp).
-        let usedBits = zip(proposed, rawSegments).reduce(Int64(0)) { sum, pair in
-            sum + Int64(Double(pair.0) * (pair.1.end - pair.1.start))
-        }
-        let residualBits = targetVideoBits - usedBits
-        if let lastIdx = proposed.indices.last {
-            let lastDuration = rawSegments[lastIdx].end - rawSegments[lastIdx].start
-            if lastDuration > 0 {
-                let adjusted = proposed[lastIdx] + Int(Double(residualBits) / lastDuration)
-                proposed[lastIdx] = max(minBitrate, min(maxBitrate, adjusted))
-            }
-        }
+        let proposed = weights.map { Int(rate(weight: $0, scale: lower)) }
 
         return zip(rawSegments, proposed).map { seg, br in
             BitrateSegment(start: seg.start, end: seg.end, bitrate: br)

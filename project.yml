@@ -57,7 +57,7 @@ targets:
       properties:
         LSMinimumSystemVersion: "15.0"
         NSHighResolutionCapable: true
-        CFBundleShortVersionString: "0.0.3"
+        CFBundleShortVersionString: "0.0.4"
         CFBundleVersion: "1"
         CFBundleDocumentTypes:
           - CFBundleTypeName: Video

@@ -24,6 +24,20 @@ final class PreAnalyzerTests: XCTestCase {
         XCTAssertLessThanOrEqual(curve.peakComplexity, 1.0)
     }
 
+    func testStaticTextureGetsMoreWeightWithoutMotion() {
+        let log = """
+        frame:0 pts_time:0
+        lavfi.signalstats.YDIF=0
+        lavfi.entropy.normalized_entropy.normal.Y=0.10
+        frame:1 pts_time:1
+        lavfi.signalstats.YDIF=0
+        lavfi.entropy.normalized_entropy.normal.Y=0.75
+        """
+        let curve = PreAnalyzer.parseMetadataLog(log, duration: 2)
+        XCTAssertEqual(curve.samples.count, 2)
+        XCTAssertGreaterThan(curve.samples[1].complexity, curve.samples[0].complexity)
+    }
+
     func testEmptyLogReturnsEmptyCurve() {
         let curve = PreAnalyzer.parseMetadataLog("", duration: 10)
         XCTAssertTrue(curve.samples.isEmpty)

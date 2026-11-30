@@ -9,6 +9,7 @@ enum FFmpegProcess {
     static func run(
         arguments: [String],
         ffmpegURL: URL? = nil,
+        standardOutput: FileHandle = .nullDevice,
         onStderrChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> Int32 {
         let url = try ffmpegURL ?? FFmpegBinary.ffmpeg()
@@ -19,7 +20,7 @@ enum FFmpegProcess {
 
         let stderr = Pipe()
         process.standardError = stderr
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = standardOutput
 
         let errorAccumulator = ErrorAccumulator()
         stderr.fileHandleForReading.readabilityHandler = { handle in

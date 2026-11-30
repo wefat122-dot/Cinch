@@ -64,6 +64,8 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
         duration: TimeInterval,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws {
+        let sourceRate = job.input.metadata?.video.frameRate ?? 0
+        let frameRate = sourceRate.isFinite && sourceRate > 0 ? sourceRate : nil
         let x265Params = X265Options.params(
             pass: pass,
             statsFile: statsFile,
@@ -71,7 +73,8 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             hdr10: hdr10,
             colorPrimaries: primaries,
             colorTransfer: transfer,
-            colorMatrix: matrix
+            colorMatrix: matrix,
+            frameRate: frameRate
         )
         let args = X265Options.ffmpegArguments(
             inputURL: job.input.url,
@@ -80,6 +83,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             outputURL: outputURL,
             preset: preset,
             scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
+            frameRate: frameRate,
             x265Params: x265Params
         )
 
