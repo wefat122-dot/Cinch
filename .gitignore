@@ -1,0 +1,53 @@
+# Xcode / Swift
+build/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+xcuserdata/
+*.moved-aside
+*.xccheckout
+*.xcscmblueprint
+
+# xcodegen 生成的项目文件（从 project.yml 重建）
+Cinch.xcodeproj/
+
+# Swift Package Manager
+.swiftpm/
+.build/
+Packages/
+Package.pins
+*.xcodeproj
+!project.yml
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 构建中间产物
+~/cinch-build/
+Scripts/build-tmp/
+
+# 签名密钥（绝不提交）
+*.p12
+*.cer
+*.mobileprovision
+AuthKey_*.p8
+
+# 日志
+*.log
+
+# 内嵌 ffmpeg（巨大，用 Git LFS 或 Release Assets）
+# 取消注释下面两行表示不提交，让开发者各自构建
+# Cinch/Resources/ffmpeg
+# Cinch/Resources/ffprobe
