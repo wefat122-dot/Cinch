@@ -137,8 +137,38 @@ final class MainViewModel: ObservableObject {
     }
 
     func start() {
-        // Wired up in M6 when TranscodeQueue lands.
+        guard !files.isEmpty else { return }
+        for file in files where file.metadata != nil {
+            let out = Self.outputURL(for: file)
+            let plans = AudioTrackPlanner.plan(file.metadata?.audioTracks ?? [])
+            let subPlan = SubtitlePlanner.plan(file.metadata?.subtitleTracks ?? [])
+            let job = TranscodeJob(
+                input: file, outputURL: out,
+                tier: tier, targetSizeMB: targetSizeMB,
+                audioPlan: plans, subtitlePlan: subPlan
+            )
+            TranscodeQueue.shared.enqueue(job)
+        }
+        TranscodeQueue.shared.start()
     }
+
+    private static func outputURL(for file: MediaFile) -> URL {
+        file.url
+            .deletingPathExtension()
+            .appendingPathExtension("transcoded.mp4")
+    }
+}
+
+extension TranscodeQueue {
+    static let shared: TranscodeQueue = {
+        TranscodeQueue(
+            sessionFactory: { _ in
+                let encoder: any Encoder = HardwareEncoder()
+                return TranscodeSession(encoder: encoder)
+            },
+            notifier: SystemNotifier()
+        )
+    }()
 }
 
 #Preview("Empty") {
