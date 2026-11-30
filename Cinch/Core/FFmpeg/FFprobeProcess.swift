@@ -1,35 +1,46 @@
 import Foundation
 
-/// Runs `ffprobe` and returns its stdout. Used by `Probe` to collect stream/format JSON.
+/// Runs ffprobe and drains both pipes while it is working.
 enum FFprobeProcess {
     static func run(arguments: [String], ffprobeURL: URL? = nil) async throws -> Data {
-        let url = try ffprobeURL ?? FFmpegBinary.ffprobe()
+        let process = Process()
+        process.executableURL = try ffprobeURL ?? FFmpegBinary.ffprobe()
+        process.arguments = arguments
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            process.executableURL = url
-            process.arguments = arguments
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
 
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
+        async let output = read(stdout.fileHandleForReading)
+        async let errors = read(stderr.fileHandleForReading)
+        let (out, err) = try await (output, errors)
+        let status = await exitStatus(of: process)
+        guard status == 0 else {
+            let message = String(decoding: err, as: UTF8.self)
+            throw TranscodeError.probeFailed(message.isEmpty ? "ffprobe exited \(status)" : message)
+        }
+        return out
+    }
 
-            process.terminationHandler = { proc in
-                let out = (try? stdout.fileHandleForReading.readToEnd()) ?? Data()
-                if proc.terminationStatus == 0 {
-                    continuation.resume(returning: out)
-                } else {
-                    let errData = (try? stderr.fileHandleForReading.readToEnd()) ?? Data()
-                    let message = String(data: errData, encoding: .utf8) ?? "ffprobe exited \(proc.terminationStatus)"
-                    continuation.resume(throwing: TranscodeError.probeFailed(message))
+    private static func read(_ handle: FileHandle) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try handle.readToEnd() ?? Data())
+                } catch {
+                    continuation.resume(throwing: error)
                 }
             }
+        }
+    }
 
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
+    private static func exitStatus(of process: Process) async -> Int32 {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                process.waitUntilExit()
+                continuation.resume(returning: process.terminationStatus)
             }
         }
     }

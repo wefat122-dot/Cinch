@@ -4,13 +4,28 @@ import Foundation
 enum Probe {
     static func probe(url: URL, ffprobeURL: URL? = nil) async throws -> MediaMetadata {
         let args = [
-            "-v", "quiet",
+            "-v", "error",
             "-print_format", "json",
             "-show_streams",
             "-show_format",
             "-show_chapters",
             url.path
         ]
+        let quickArgs = ["-probesize", "1048576", "-analyzeduration", "1000000"] + args
+        let indexedExtensions = ["mkv", "webm", "mp4", "mov", "m4v"]
+        if indexedExtensions.contains(url.pathExtension.lowercased()),
+           let data = try? await FFprobeProcess.run(arguments: quickArgs, ffprobeURL: ffprobeURL),
+           let metadata = try? parse(data: data),
+           metadata.duration > 0,
+           metadata.video.width > 0, metadata.video.height > 0,
+           metadata.video.frameRate > 0, !metadata.video.pixelFormat.isEmpty,
+           metadata.audioTracks.allSatisfy({ !$0.codec.isEmpty && $0.channels > 0 && $0.sampleRate > 0 }),
+           metadata.subtitleTracks.allSatisfy({ !$0.codec.isEmpty }),
+           metadata.video.colorTransfer != "smpte2084" || metadata.video.hdr10Metadata != nil,
+           ["matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2"].contains(metadata.container) {
+            return metadata
+        }
+
         let data = try await FFprobeProcess.run(arguments: args, ffprobeURL: ffprobeURL)
         return try parse(data: data)
     }
