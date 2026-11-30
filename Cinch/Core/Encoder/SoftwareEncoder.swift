@@ -4,6 +4,7 @@ import Foundation
 ///
 /// Produces a raw `.hevc` elementary stream; MP4Muxer later muxes it with audio/subtitles.
 final class SoftwareEncoder: Encoder, @unchecked Sendable {
+    static let totalPasses = 2
     let preset: X265Options.Preset
     private let tempDirectory: URL
     private let ffmpegURL: URL?
@@ -87,7 +88,13 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             ffmpegURL: ffmpegURL,
             onStderrChunk: { chunk in
                 parser.append(chunk)
-                progress(.init(pass: pass, fraction: parser.fractionComplete, bytesWritten: nil))
+                progress(.init(
+                    pass: pass,
+                    fraction: parser.fractionComplete,
+                    bytesWritten: nil,
+                    fps: parser.fps,
+                    timeCode: parser.timeCode
+                ))
             }
         )
     }

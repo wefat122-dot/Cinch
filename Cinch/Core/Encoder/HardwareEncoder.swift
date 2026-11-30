@@ -7,6 +7,7 @@ import CoreMedia
 ///
 /// Output is a raw HEVC elementary stream; MP4Muxer later assembles it with audio and subtitles.
 final class HardwareEncoder: Encoder, @unchecked Sendable {
+    static let totalPasses = 1
     private let tempDirectory: URL
 
     init(tempDirectory: URL = FileManager.default.temporaryDirectory) {

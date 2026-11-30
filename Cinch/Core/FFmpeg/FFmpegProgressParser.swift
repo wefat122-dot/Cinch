@@ -1,14 +1,16 @@
 import Foundation
 
-/// Parses ffmpeg stderr "frame=.. time=hh:mm:ss.cs" lines into a 0–1 progress value.
+/// Parses ffmpeg stderr "frame=.. fps=.. time=hh:mm:ss.cs" lines.
 ///
-/// Give it `totalDuration` (seconds) up front; feed each stderr chunk via `append`;
-/// read `fractionComplete` whenever UI wants to refresh.
+/// Call `append(_:)` with each stderr chunk, then read the latest snapshot
+/// (fractionComplete / fps / timeCode) whenever UI wants to refresh.
 final class FFmpegProgressParser: @unchecked Sendable {
     private let totalDuration: TimeInterval
     private let lock = NSLock()
     private var pending = ""
     private var latestSeconds: TimeInterval = 0
+    private var latestFPS: Double?
+    private var latestTimeCode: String?
 
     init(totalDuration: TimeInterval) {
         self.totalDuration = max(totalDuration, 0.001)
@@ -18,15 +20,24 @@ final class FFmpegProgressParser: @unchecked Sendable {
         guard let text = String(data: chunk, encoding: .utf8) else { return }
         lock.lock(); defer { lock.unlock() }
         pending.append(text)
-        // ffmpeg writes "\r"-delimited progress lines; normalize so splitting works.
         pending = pending.replacingOccurrences(of: "\r", with: "\n")
         var consumed: String.Index = pending.startIndex
         while let nl = pending.range(of: "\n", range: consumed..<pending.endIndex) {
             let line = pending[consumed..<nl.lowerBound]
-            if let seconds = Self.parseTime(in: line) { latestSeconds = seconds }
+            ingest(line)
             consumed = nl.upperBound
         }
         pending.removeSubrange(pending.startIndex..<consumed)
+    }
+
+    private func ingest<S: StringProtocol>(_ line: S) {
+        if let spec = Self.capture(after: "time=", in: line), let seconds = Self.parseHMS(spec) {
+            latestSeconds = seconds
+            latestTimeCode = Self.formatTime(seconds)
+        }
+        if let spec = Self.capture(after: "fps=", in: line), let fps = Double(spec) {
+            latestFPS = fps
+        }
     }
 
     var fractionComplete: Double {
@@ -34,11 +45,26 @@ final class FFmpegProgressParser: @unchecked Sendable {
         return min(1.0, max(0.0, latestSeconds / totalDuration))
     }
 
-    static func parseTime<S: StringProtocol>(in line: S) -> TimeInterval? {
-        guard let range = line.range(of: "time=") else { return nil }
+    var fps: Double? {
+        lock.lock(); defer { lock.unlock() }
+        return latestFPS
+    }
+
+    var timeCode: String? {
+        lock.lock(); defer { lock.unlock() }
+        return latestTimeCode
+    }
+
+    static func capture<S: StringProtocol>(after key: String, in line: S) -> String? {
+        guard let range = line.range(of: key) else { return nil }
         let tail = line[range.upperBound...]
         let spec = tail.prefix { !$0.isWhitespace }
-        return parseHMS(String(spec))
+        return spec.isEmpty ? nil : String(spec)
+    }
+
+    static func parseTime<S: StringProtocol>(in line: S) -> TimeInterval? {
+        guard let spec = capture(after: "time=", in: line) else { return nil }
+        return parseHMS(spec)
     }
 
     static func parseHMS(_ spec: String) -> TimeInterval? {
@@ -49,5 +75,10 @@ final class FFmpegProgressParser: @unchecked Sendable {
               let m = Double(parts[1]),
               let s = Double(parts[2]) else { return nil }
         return h * 3600 + m * 60 + s
+    }
+
+    static func formatTime(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds)
+        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
     }
 }

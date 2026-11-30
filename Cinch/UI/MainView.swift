@@ -222,14 +222,14 @@ final class MainViewModel: ObservableObject {
         let session = TranscodeSession(encoder: encoder)
 
         let jobID = file.id
-        files[index].state = .encoding(progress: 0)
+        files[index].state = .running(.ready)
 
         do {
             let output = try await session.run(job: job) { [weak self] progress in
                 Task { @MainActor in
                     guard let self,
                           let i = self.files.firstIndex(where: { $0.id == jobID }) else { return }
-                    self.files[i].state = .encoding(progress: progress.fraction)
+                    self.files[i].state = .running(progress)
                 }
             }
             if let i = files.firstIndex(where: { $0.id == jobID }) {

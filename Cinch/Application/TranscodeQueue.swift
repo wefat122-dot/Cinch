@@ -80,6 +80,10 @@ final class TranscodeQueue: ObservableObject {
     }
 }
 
+extension TranscodeNotifier where Self == SystemNotifier {
+    static var system: SystemNotifier { SystemNotifier() }
+}
+
 protocol TranscodeNotifier: Sendable {
     func didComplete(job: TranscodeJob)
     func didFail(job: TranscodeJob, error: TranscodeError)

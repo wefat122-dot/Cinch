@@ -6,6 +6,7 @@ import Foundation
 /// side-data forwarding in one pipeline, which gets HDR10 metadata into the output
 /// without the custom VT-callback wiring that was left as a scaffold.
 final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
+    static let totalPasses = 1
     private let tempDirectory: URL
     private let ffmpegURL: URL?
 
@@ -29,7 +30,13 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
             ffmpegURL: ffmpegURL,
             onStderrChunk: { chunk in
                 parser.append(chunk)
-                progress(.init(pass: 1, fraction: parser.fractionComplete, bytesWritten: nil))
+                progress(.init(
+                    pass: 1,
+                    fraction: parser.fractionComplete,
+                    bytesWritten: nil,
+                    fps: parser.fps,
+                    timeCode: parser.timeCode
+                ))
             }
         )
         return outputURL

@@ -32,7 +32,7 @@ struct MediaFile: Identifiable, Hashable, Sendable {
         case analyzing
         case ready
         case queued
-        case encoding(progress: Double)
+        case running(TranscodeProgress)
         case completed(output: URL)
         case failed(TranscodeError)
         case skipped

@@ -83,11 +83,13 @@ enum PreAnalyzer {
     }
 
     /// Scans the given url via ffmpeg. Requires the embedded ffmpeg binary.
+    /// `onProgress` fires with (fraction, fps, timeCode) as ffmpeg reports progress.
     static func scan(
         url: URL,
         duration: TimeInterval,
         sceneThreshold: Double = 0.2,
-        ffmpegURL: URL? = nil
+        ffmpegURL: URL? = nil,
+        onProgress: (@Sendable (Double, Double?, String?) -> Void)? = nil
     ) async throws -> ComplexityCurve {
         let args = [
             "-nostdin", "-hide_banner",
@@ -97,10 +99,15 @@ enum PreAnalyzer {
         ]
 
         let collector = MetadataCollector()
+        let parser = FFmpegProgressParser(totalDuration: duration)
         try await FFmpegProcess.run(
             arguments: args,
             ffmpegURL: ffmpegURL,
-            onStderrChunk: { chunk in Task { await collector.append(chunk) } }
+            onStderrChunk: { chunk in
+                Task { await collector.append(chunk) }
+                parser.append(chunk)
+                onProgress?(parser.fractionComplete, parser.fps, parser.timeCode)
+            }
         )
         let text = await collector.text()
         return parseMetadataLog(text, duration: duration, sceneThreshold: sceneThreshold)

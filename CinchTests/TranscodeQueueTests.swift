@@ -88,6 +88,7 @@ final class TranscodeQueueTests: XCTestCase {
 // MARK: - Test doubles
 
 private struct SuccessfulEncoder: Encoder, @unchecked Sendable {
+    static let totalPasses = 1
     func encode(
         job: TranscodeJob,
         curve: BitrateCurve,
@@ -99,6 +100,7 @@ private struct SuccessfulEncoder: Encoder, @unchecked Sendable {
 }
 
 private struct FailingEncoder: Encoder, @unchecked Sendable {
+    static let totalPasses = 1
     func encode(
         job: TranscodeJob,
         curve: BitrateCurve,
@@ -110,13 +112,19 @@ private struct FailingEncoder: Encoder, @unchecked Sendable {
 
 private struct NoopMuxer: MuxerInvoking {
     func mux(
-        rawVideo: URL, frameRate: Double, sourceURL: URL, outputURL: URL,
-        audioPlan: [AudioTrackPlan], subtitlePlan: SubtitlePlan, subtitleTracks: [SubtitleTrack]
+        rawVideo: URL, frameRate: Double, duration: TimeInterval,
+        sourceURL: URL, outputURL: URL,
+        audioPlan: [AudioTrackPlan], subtitlePlan: SubtitlePlan,
+        subtitleTracks: [SubtitleTrack],
+        onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws {}
 }
 
 private struct NoopScanner: ComplexityScanning {
-    func scan(url: URL, duration: TimeInterval) async throws -> ComplexityCurve { .empty }
+    func scan(
+        url: URL, duration: TimeInterval,
+        onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
+    ) async throws -> ComplexityCurve { .empty }
 }
 
 private actor CallRecorder: TranscodeNotifier {
