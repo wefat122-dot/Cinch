@@ -1,0 +1,94 @@
+import Foundation
+
+/// Two-pass x265 encoder driven by the embedded ffmpeg binary.
+///
+/// Produces a raw `.hevc` elementary stream; MP4Muxer later muxes it with audio/subtitles.
+final class SoftwareEncoder: Encoder, @unchecked Sendable {
+    let preset: X265Options.Preset
+    private let tempDirectory: URL
+    private let ffmpegURL: URL?
+
+    init(
+        preset: X265Options.Preset = .slow,
+        tempDirectory: URL = FileManager.default.temporaryDirectory,
+        ffmpegURL: URL? = nil
+    ) {
+        self.preset = preset
+        self.tempDirectory = tempDirectory
+        self.ffmpegURL = ffmpegURL
+    }
+
+    func encode(
+        job: TranscodeJob,
+        curve: BitrateCurve,
+        progress: @Sendable @escaping (EncodeProgress) -> Void
+    ) async throws -> URL {
+        let duration = job.input.metadata?.duration ?? 0
+        let statsFile = tempDirectory.appendingPathComponent("cinch-\(job.id.uuidString).stats")
+        let outputURL = tempDirectory.appendingPathComponent("cinch-\(job.id.uuidString).hevc")
+
+        let hdr10 = job.input.metadata?.video.hdr10Metadata
+        let primaries = job.input.metadata?.video.colorPrimaries ?? "bt2020"
+        let transfer = job.input.metadata?.video.colorTransfer ?? "smpte2084"
+        let matrix = job.input.metadata?.video.colorSpace ?? "bt2020nc"
+
+        try await runPass(
+            pass: 1, statsFile: statsFile, outputURL: nil,
+            job: job, curve: curve, hdr10: hdr10,
+            primaries: primaries, transfer: transfer, matrix: matrix,
+            duration: duration, progress: progress
+        )
+
+        try await runPass(
+            pass: 2, statsFile: statsFile, outputURL: outputURL,
+            job: job, curve: curve, hdr10: hdr10,
+            primaries: primaries, transfer: transfer, matrix: matrix,
+            duration: duration, progress: progress
+        )
+
+        try? FileManager.default.removeItem(at: statsFile)
+        return outputURL
+    }
+
+    private func runPass(
+        pass: Int,
+        statsFile: URL,
+        outputURL: URL?,
+        job: TranscodeJob,
+        curve: BitrateCurve,
+        hdr10: HDR10Metadata?,
+        primaries: String?,
+        transfer: String?,
+        matrix: String?,
+        duration: TimeInterval,
+        progress: @Sendable @escaping (EncodeProgress) -> Void
+    ) async throws {
+        let x265Params = X265Options.params(
+            pass: pass,
+            statsFile: statsFile,
+            curve: curve,
+            hdr10: hdr10,
+            colorPrimaries: primaries,
+            colorTransfer: transfer,
+            colorMatrix: matrix
+        )
+        let args = X265Options.ffmpegArguments(
+            inputURL: job.input.url,
+            pass: pass,
+            statsFile: statsFile,
+            outputURL: outputURL,
+            preset: preset,
+            x265Params: x265Params
+        )
+
+        let parser = FFmpegProgressParser(totalDuration: duration)
+        try await FFmpegProcess.run(
+            arguments: args,
+            ffmpegURL: ffmpegURL,
+            onStderrChunk: { chunk in
+                parser.append(chunk)
+                progress(.init(pass: pass, fraction: parser.fractionComplete, bytesWritten: nil))
+            }
+        )
+    }
+}
