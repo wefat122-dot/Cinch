@@ -7,9 +7,12 @@ struct CinchApp: App {
     var body: some Scene {
         WindowGroup {
             MainView()
-                .frame(minWidth: 520, minHeight: 360)
+                .frame(minWidth: 640, minHeight: 440)
         }
-        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+
+        Settings {
+            SettingsView()
+        }
     }
 }
