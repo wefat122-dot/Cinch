@@ -3,21 +3,33 @@ import SwiftUI
 struct FileRowView: View {
     @Binding var file: MediaFile
     let onRemove: () -> Void
-    @State private var isExpanded = false
+    var scale: CGFloat = 1
+    var settingsDisabled = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
 
-            if isExpanded, file.metadata != nil {
+            stateView
+
+            if file.metadata != nil {
                 Divider()
-                AudioTrackPicker(plans: $file.audioPlan)
-                SubtitleTrackPicker(plan: $file.subtitlePlan,
-                                    tracks: file.metadata?.subtitleTracks ?? [])
+                VStack(alignment: .leading, spacing: 10 * scale) {
+                    Picker("分辨率上限", selection: $file.resolution) {
+                        ForEach(OutputResolution.allCases, id: \.self) { resolution in
+                            Text(resolution.label).tag(resolution)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    AudioTrackPicker(plans: $file.audioPlan)
+                    SubtitleTrackPicker(plan: $file.subtitlePlan,
+                                        tracks: file.metadata?.subtitleTracks ?? [])
+                }
+                .disabled(settingsDisabled)
             }
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 12)
+        .padding(.vertical, 10 * scale)
+        .padding(.horizontal, 12 * scale)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -30,28 +42,17 @@ struct FileRowView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(file.displayName)
-                    .font(.body).fontWeight(.medium)
+                    .font(.system(size: 14 * scale, weight: .medium))
                     .lineLimit(1).truncationMode(.middle)
 
                 Text(summaryLine)
-                    .font(.caption)
+                    .font(.system(size: 12 * scale))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                stateView
             }
 
             Spacer(minLength: 8)
-
-            if file.metadata != nil {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
 
             Button {
                 onRemove()
@@ -80,48 +81,49 @@ struct FileRowView: View {
         case .analyzing:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("探测中…").font(.caption).foregroundStyle(.secondary)
+                Text("探测中…").font(.system(size: 12 * scale)).foregroundStyle(.secondary)
             }
         case .running(let p):
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Label(p.stage.label, systemImage: p.stage.systemImage)
                         .labelStyle(.titleAndIcon)
-                        .font(.caption).fontWeight(.medium)
+                        .font(.system(size: 12 * scale)).fontWeight(.medium)
                     Spacer()
                     Text(String(format: "%.1f%%", p.fraction * 100))
-                        .font(.caption).monospacedDigit()
+                        .font(.system(size: 12 * scale)).monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: p.fraction)
+                Gauge(value: min(max(p.fraction, 0), 1)) { Text(p.stage.label) }
+                    .gaugeStyle(TranscodeBarStyle(height: 6 * scale))
                 HStack(spacing: 10) {
                     if let fps = p.fps {
                         Text("\(String(format: "%.1f", fps)) fps")
-                            .font(.caption2).monospacedDigit()
+                            .font(.system(size: 11 * scale)).monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                     if let tc = p.timeCode {
                         Text(tc)
-                            .font(.caption2).monospacedDigit()
+                            .font(.system(size: 11 * scale)).monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                     if let dur = file.metadata?.duration, dur > 0, p.timeCode != nil {
                         Text("/ \(FileRowView.formatHMS(dur))")
-                            .font(.caption2).monospacedDigit()
+                            .font(.system(size: 11 * scale)).monospacedDigit()
                             .foregroundStyle(.tertiary)
                     }
                 }
             }
-            .frame(maxWidth: 360, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .completed:
             Label("完成", systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(.green)
+                .font(.system(size: 12 * scale)).foregroundStyle(.green)
         case .failed(let err):
             Label(errorDescription(err), systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.red).lineLimit(1)
+                .font(.system(size: 12 * scale)).foregroundStyle(.red).lineLimit(1)
         case .skipped:
             Label("已跳过", systemImage: "forward.fill")
-                .font(.caption).foregroundStyle(.orange)
+                .font(.system(size: 12 * scale)).foregroundStyle(.orange)
         }
     }
 
@@ -146,5 +148,21 @@ struct FileRowView: View {
         let h = total / 3600
         let m = (total % 3600) / 60
         return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+    }
+}
+
+private struct TranscodeBarStyle: GaugeStyle {
+    let height: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        GeometryReader { geometry in
+            Capsule()
+                .fill(.secondary.opacity(0.2))
+                .overlay(alignment: .leading) {
+                    Capsule().fill(Color.accentColor)
+                        .frame(width: geometry.size.width * configuration.value)
+                }
+        }
+        .frame(height: height)
     }
 }

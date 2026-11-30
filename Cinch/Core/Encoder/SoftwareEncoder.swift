@@ -79,6 +79,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             statsFile: statsFile,
             outputURL: outputURL,
             preset: preset,
+            scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
             x265Params: x265Params
         )
 

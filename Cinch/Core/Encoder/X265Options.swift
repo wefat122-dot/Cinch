@@ -61,6 +61,7 @@ enum X265Options {
         outputURL: URL?,
         preset: Preset = .slow,
         pixelFormat: String = "yuv420p10le",
+        scaleFilter: String? = nil,
         x265Params: String
     ) -> [String] {
         var args: [String] = [
@@ -73,6 +74,7 @@ enum X265Options {
             "-x265-params", x265Params,
             "-an", "-sn"
         ]
+        if let scaleFilter { args.append(contentsOf: ["-vf", scaleFilter]) }
         if pass == 1 {
             args.append(contentsOf: ["-f", "null", "/dev/null"])
         } else if let outputURL {

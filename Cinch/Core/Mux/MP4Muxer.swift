@@ -76,19 +76,22 @@ enum MP4Muxer {
         }
 
         if case .embedSoft = subtitlePlan.externalSubtitle {
-            args.append(contentsOf: ["-map", "2:s:0", "-c:s:\(outputSubtitleIndex)", "mov_text"])
-            outputSubtitleIndex += 1
-        }
-
-        // Default-display subtitle: the first included text track in that language.
-        if outputSubtitleIndex > 0,
-           let defaultLang = subtitlePlan.defaultLanguage,
-           let defaultOutIdx = Self.firstOutputIndex(
-            matchingLanguage: defaultLang,
-            subtitlePlan: subtitlePlan,
-            subtitleTracks: subtitleTracks
-           )
-        {
+            // Explicitly enable the imported subtitle instead of inheriting the
+            // source container's default track selection.
+            for index in 0..<outputSubtitleIndex {
+                args.append(contentsOf: ["-disposition:s:\(index)", "-default"])
+            }
+            args.append(contentsOf: [
+                "-map", "2:s:0",
+                "-c:s:\(outputSubtitleIndex)", "mov_text",
+                "-disposition:s:\(outputSubtitleIndex)", "default"
+            ])
+        } else if let defaultLang = subtitlePlan.defaultLanguage,
+                  let defaultOutIdx = Self.firstOutputIndex(
+                    matchingLanguage: defaultLang,
+                    subtitlePlan: subtitlePlan,
+                    subtitleTracks: subtitleTracks
+                  ) {
             args.append(contentsOf: ["-disposition:s:\(defaultOutIdx)", "default+forced"])
         }
 
