@@ -44,23 +44,28 @@ struct MainView: View {
     }
 
     private var fileList: some View {
-        ScrollView {
-            LazyVStack(spacing: 8) {
-                ForEach(model.files.indices, id: \.self) { i in
-                    FileRowView(
-                        file: $model.files[i],
-                        onRemove: { model.remove(id: model.files[i].id) }
-                    )
+        GeometryReader { geometry in
+            let scale = min(1.6, max(1, max(geometry.size.width / 680, geometry.size.height / 520)))
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(model.files.indices, id: \.self) { i in
+                        FileRowView(
+                            file: $model.files[i],
+                            onRemove: { model.remove(id: model.files[i].id) },
+                            scale: scale, settingsDisabled: model.isRunning
+                        )
+                    }
+                    Button {
+                        model.pickMoreFiles()
+                    } label: {
+                        Label("添加文件", systemImage: "plus.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
                 }
-                Button {
-                    model.pickMoreFiles()
-                } label: {
-                    Label("添加文件", systemImage: "plus.circle")
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 4)
+                .padding(16)
             }
-            .padding(16)
+            .environment(\.font, .system(size: 13 * scale))
         }
     }
 

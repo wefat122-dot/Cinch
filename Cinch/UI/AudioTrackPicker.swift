@@ -3,6 +3,8 @@ import SwiftUI
 struct AudioTrackPicker: View {
     @Binding var plans: [AudioTrackPlan]
 
+    @State private var showsTracks = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("音轨")
@@ -12,8 +14,23 @@ struct AudioTrackPicker: View {
             if plans.isEmpty {
                 Text("无音轨").font(.caption).foregroundStyle(.tertiary)
             } else {
-                ForEach(plans.indices, id: \.self) { i in
-                    row(for: i)
+                Button {
+                    showsTracks.toggle()
+                } label: {
+                    Label("已选 \(plans.filter(\.include).count) / \(plans.count) 条音轨",
+                          systemImage: "chevron.down")
+                }
+                .popover(isPresented: $showsTracks, arrowEdge: .bottom) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(plans.indices, id: \.self) { i in
+                                row(for: i)
+                            }
+                        }
+                        .padding()
+                    }
+                    .frame(width: 390)
+                    .frame(height: min(300, CGFloat(plans.count) * 34 + 32))
                 }
             }
         }

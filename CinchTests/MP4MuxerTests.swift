@@ -98,16 +98,22 @@ final class MP4MuxerTests: XCTestCase {
         XCTAssertTrue(args.contains("default+forced"))
     }
 
-    func testExternalSoftSubAddsThirdInput() {
+    func testExternalSoftSubIsDefaultAlongsideEmbeddedSubtitle() {
         var plan = SubtitlePlan.defaultPlan
         plan.externalSubtitle = .embedSoft(url: URL(fileURLWithPath: "/tmp/subs.srt"))
+        plan.defaultLanguage = "eng"
         let args = MP4Muxer.buildArguments(
             videoURL: video, frameRate: 24,
             sourceURL: source, outputURL: output,
             audioPlan: [], subtitlePlan: plan,
-            subtitleTracks: []
+            subtitleTracks: [subTrack(codec: "subrip", index: 0, lang: "eng")]
         )
         XCTAssertTrue(args.contains("/tmp/subs.srt"))
         XCTAssertTrue(args.contains("2:s:0"))
+        XCTAssertTrue(args.contains("1:s:0"))
+        let embeddedDisposition = args.firstIndex(of: "-disposition:s:0")
+        let externalDisposition = args.firstIndex(of: "-disposition:s:1")
+        XCTAssertEqual(embeddedDisposition.map { args[$0 + 1] }, "-default")
+        XCTAssertEqual(externalDisposition.map { args[$0 + 1] }, "default")
     }
 }
