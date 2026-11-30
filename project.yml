@@ -1,0 +1,74 @@
+name: Cinch
+options:
+  bundleIdPrefix: com.wefat122
+  deploymentTarget:
+    macOS: "15.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    SWIFT_STRICT_CONCURRENCY: complete
+
+targets:
+  Cinch:
+    type: application
+    platform: macOS
+    sources:
+      - path: Cinch
+        excludes:
+          - "Resources/ffmpeg"
+          - "Resources/ffprobe"
+    resources:
+      - path: Cinch/Resources/Assets.xcassets
+      # ffmpeg/ffprobe will be added here once Scripts/build-ffmpeg.sh produces them:
+      # - path: Cinch/Resources/ffmpeg
+      # - path: Cinch/Resources/ffprobe
+    info:
+      path: Cinch/App/Info.plist
+      properties:
+        LSMinimumSystemVersion: "15.0"
+        NSHighResolutionCapable: true
+        CFBundleShortVersionString: "0.0.1"
+        CFBundleVersion: "1"
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Video
+            LSItemContentTypes:
+              - public.movie
+              - public.video
+            LSHandlerRank: Alternate
+    entitlements:
+      path: Cinch/App/Cinch.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.cs.allow-unsigned-executable-memory: true
+
+  CinchTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: CinchTests
+    dependencies:
+      - target: Cinch
+
+schemes:
+  Cinch:
+    build:
+      targets:
+        Cinch: all
+        CinchTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CinchTests
+    archive:
+      config: Release
