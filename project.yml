@@ -28,9 +28,30 @@ targets:
           - "Resources/ffprobe"
     resources:
       - path: Cinch/Resources/Assets.xcassets
-      # ffmpeg/ffprobe will be added here once Scripts/build-ffmpeg.sh produces them:
-      # - path: Cinch/Resources/ffmpeg
-      # - path: Cinch/Resources/ffprobe
+    buildRules:
+    postBuildScripts:
+      - name: Copy embedded ffmpeg
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/Cinch/Resources/ffmpeg
+          - $(SRCROOT)/Cinch/Resources/ffprobe
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ffmpeg
+          - $(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ffprobe
+        script: |
+          set -euo pipefail
+          DEST="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Resources"
+          mkdir -p "$DEST"
+          for tool in ffmpeg ffprobe; do
+            src="$SRCROOT/Cinch/Resources/$tool"
+            if [ -f "$src" ]; then
+              cp "$src" "$DEST/$tool"
+              chmod +x "$DEST/$tool"
+              echo "Copied $tool"
+            else
+              echo "warning: embedded $tool missing — run Scripts/build-ffmpeg.sh"
+            fi
+          done
     info:
       path: Cinch/App/Info.plist
       properties:

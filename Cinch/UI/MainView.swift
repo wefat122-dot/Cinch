@@ -46,8 +46,11 @@ struct MainView: View {
     private var fileList: some View {
         ScrollView {
             LazyVStack(spacing: 8) {
-                ForEach(model.files) { file in
-                    FileRowView(file: file) { model.remove(id: file.id) }
+                ForEach(model.files.indices, id: \.self) { i in
+                    FileRowView(
+                        file: $model.files[i],
+                        onRemove: { model.remove(id: model.files[i].id) }
+                    )
                 }
                 Button {
                     model.pickMoreFiles()
@@ -120,8 +123,26 @@ final class MainViewModel: ObservableObject {
     @Published var preAnalysisDepth: String = PreAnalysisDepth.medium.rawValue
 
     func addFiles(_ urls: [URL]) {
-        let new = urls.map { MediaFile(url: $0) }
-        files.append(contentsOf: new)
+        let newFiles = urls.map { url in
+            MediaFile(url: url, state: .analyzing)
+        }
+        files.append(contentsOf: newFiles)
+        for file in newFiles { Task { await self.probe(fileID: file.id) } }
+    }
+
+    private func probe(fileID: MediaFile.ID) async {
+        guard let url = files.first(where: { $0.id == fileID })?.url else { return }
+        let result = await ProbeService.probe(url: url)
+        guard let idx = files.firstIndex(where: { $0.id == fileID }) else { return }
+        switch result {
+        case .success(let metadata):
+            files[idx].metadata = metadata
+            files[idx].state = .ready
+            files[idx].audioPlan = AudioTrackPlanner.plan(metadata.audioTracks)
+            files[idx].subtitlePlan = SubtitlePlanner.plan(metadata.subtitleTracks)
+        case .failure(let err):
+            files[idx].state = .failed(err)
+        }
     }
 
     func pickMoreFiles() {
@@ -140,12 +161,11 @@ final class MainViewModel: ObservableObject {
         guard !files.isEmpty else { return }
         for file in files where file.metadata != nil {
             let out = Self.outputURL(for: file)
-            let plans = AudioTrackPlanner.plan(file.metadata?.audioTracks ?? [])
-            let subPlan = SubtitlePlanner.plan(file.metadata?.subtitleTracks ?? [])
             let job = TranscodeJob(
                 input: file, outputURL: out,
                 tier: tier, targetSizeMB: targetSizeMB,
-                audioPlan: plans, subtitlePlan: subPlan
+                audioPlan: file.audioPlan,
+                subtitlePlan: file.subtitlePlan
             )
             TranscodeQueue.shared.enqueue(job)
         }
@@ -162,8 +182,10 @@ final class MainViewModel: ObservableObject {
 extension TranscodeQueue {
     static let shared: TranscodeQueue = {
         TranscodeQueue(
-            sessionFactory: { _ in
-                let encoder: any Encoder = HardwareEncoder()
+            sessionFactory: { job in
+                let encoder: any Encoder = job.tier == .precise
+                    ? SoftwareEncoder()
+                    : VideoToolboxFFmpegEncoder()
                 return TranscodeSession(encoder: encoder)
             },
             notifier: SystemNotifier()

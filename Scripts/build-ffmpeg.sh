@@ -10,6 +10,17 @@ WORKDIR="${CINCH_BUILD_DIR:-$HOME/cinch-build}"
 PREFIX="$WORKDIR/install"
 JOBS="$(sysctl -n hw.ncpu)"
 
+# --- Pre-flight: fail fast if build tooling is missing. ----------------------
+MISSING=()
+for tool in cmake nasm pkg-config make; do
+    command -v "$tool" >/dev/null 2>&1 || MISSING+=("$tool")
+done
+if [ ${#MISSING[@]} -gt 0 ]; then
+    echo "Missing build tools: ${MISSING[*]}" >&2
+    echo "Install with: brew install ${MISSING[*]}" >&2
+    exit 1
+fi
+
 echo "Build dir: $WORKDIR"
 echo "Install prefix: $PREFIX"
 mkdir -p "$WORKDIR"
@@ -46,6 +57,7 @@ cd "$WORKDIR/ffmpeg"
     --enable-gpl --enable-libx265 \
     --extra-cflags="-I$PREFIX/include" \
     --extra-ldflags="-L$PREFIX/lib" \
+    --extra-libs="-lc++" \
     --disable-ffplay --disable-doc \
     --disable-network \
     --disable-protocols --enable-protocol=file,pipe

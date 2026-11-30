@@ -1,0 +1,112 @@
+import SwiftUI
+
+struct AudioTrackPicker: View {
+    @Binding var plans: [AudioTrackPlan]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("音轨")
+                .font(.caption).fontWeight(.semibold)
+                .foregroundStyle(.secondary)
+
+            if plans.isEmpty {
+                Text("无音轨").font(.caption).foregroundStyle(.tertiary)
+            } else {
+                ForEach(plans.indices, id: \.self) { i in
+                    row(for: i)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(for i: Int) -> some View {
+        let plan = plans[i]
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { plans[i].include },
+                set: { plans[i].include = $0 }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label(for: plan.source))
+                        .font(.caption)
+                    if plan.source.isCommentary {
+                        Text("评论")
+                            .font(.caption2)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(.orange.opacity(0.2), in: Capsule())
+                    }
+                    if plan.source.isAtmos {
+                        Text("Atmos")
+                            .font(.caption2)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(.blue.opacity(0.2), in: Capsule())
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Picker("", selection: Binding(
+                get: { ActionKey.from(plans[i].action) },
+                set: { plans[i].action = $0.toAction(previous: plans[i].action) }
+            )) {
+                ForEach(ActionKey.allCases, id: \.self) { key in
+                    Text(key.displayName).tag(key)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 140)
+            .disabled(!plans[i].include)
+        }
+    }
+
+    private func label(for track: AudioTrack) -> String {
+        var parts: [String] = []
+        parts.append(track.codec.uppercased())
+        parts.append(track.channelLayout.isEmpty ? "\(track.channels)ch" : track.channelLayout)
+        if let lang = track.language { parts.append(lang) }
+        if let title = track.title { parts.append("· \(title)") }
+        return parts.joined(separator: " ")
+    }
+
+    private enum ActionKey: String, CaseIterable, Hashable {
+        case passthrough
+        case stereo
+        case surround51
+        case aac
+
+        static func from(_ action: AudioTrackPlan.Action) -> ActionKey {
+            switch action {
+            case .passthrough: .passthrough
+            case .downmixDolbyStereo: .stereo
+            case .downmixDolby51: .surround51
+            case .transcodeAAC: .aac
+            }
+        }
+
+        func toAction(previous: AudioTrackPlan.Action) -> AudioTrackPlan.Action {
+            switch self {
+            case .passthrough: return .passthrough
+            case .stereo: return .downmixDolbyStereo
+            case .surround51: return .downmixDolby51
+            case .aac:
+                if case .transcodeAAC(let kbps) = previous { return .transcodeAAC(bitrate: kbps) }
+                return .transcodeAAC(bitrate: 256)
+            }
+        }
+
+        var displayName: String {
+            switch self {
+            case .passthrough: "原样保留"
+            case .stereo: "Dolby 立体声"
+            case .surround51: "5.1 环绕"
+            case .aac: "AAC 256k"
+            }
+        }
+    }
+}

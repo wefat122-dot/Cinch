@@ -1,10 +1,27 @@
 import SwiftUI
 
 struct FileRowView: View {
-    let file: MediaFile
+    @Binding var file: MediaFile
     let onRemove: () -> Void
+    @State private var isExpanded = false
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+
+            if isExpanded, file.metadata != nil {
+                Divider()
+                AudioTrackPicker(plans: $file.audioPlan)
+                SubtitleTrackPicker(plan: $file.subtitlePlan,
+                                    tracks: file.metadata?.subtitleTracks ?? [])
+            }
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "film")
                 .font(.title2)
@@ -26,6 +43,16 @@ struct FileRowView: View {
 
             Spacer(minLength: 8)
 
+            if file.metadata != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { isExpanded.toggle() }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
             Button {
                 onRemove()
             } label: {
@@ -34,9 +61,6 @@ struct FileRowView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 12)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var summaryLine: String {
@@ -54,7 +78,10 @@ struct FileRowView: View {
         case .pending, .ready, .queued:
             EmptyView()
         case .analyzing:
-            ProgressView().controlSize(.small)
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("分析中…").font(.caption).foregroundStyle(.secondary)
+            }
         case .encoding(let progress):
             ProgressView(value: progress).frame(maxWidth: 240)
         case .completed:
@@ -71,8 +98,8 @@ struct FileRowView: View {
 
     private func errorDescription(_ error: TranscodeError) -> String {
         switch error {
-        case .probeFailed: "探测失败"
-        case .ffmpegFailed: "FFmpeg 失败"
+        case .probeFailed(let msg): "探测失败：\(msg.prefix(40))"
+        case .ffmpegFailed(let code, _): "FFmpeg 失败（\(code)）"
         case .vtInitFailed: "VideoToolbox 初始化失败"
         case .unsupportedSource(let msg): "不支持：\(msg)"
         case .cancelled: "已取消"
