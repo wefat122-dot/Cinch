@@ -67,7 +67,10 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         if video?.colorSpace != nil {
             args.append(contentsOf: ["-colorspace", video!.colorSpace ?? "bt2020nc"])
         }
-        if let filter = job.input.resolution.scaleFilter(for: video) {
+        if let filter = VideoFilterBuilder.filterChain(
+            subtitlePlan: job.subtitlePlan,
+            scaleFilter: job.input.resolution.scaleFilter(for: video)
+        ) {
             args.append(contentsOf: ["-vf", filter])
         }
         args.append(contentsOf: ["-an", "-sn", "-f", "hevc", outputURL.path])

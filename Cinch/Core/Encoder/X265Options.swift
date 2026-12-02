@@ -58,18 +58,63 @@ enum X265Options {
         return parts.joined(separator: ":")
     }
 
-    private static func bitrateZones(curve: BitrateCurve, frameRate: Double) -> String? {
+    /// Cap on zones per x265 command. Both macOS `ARG_MAX` (~256 KB) and x265's
+    /// own CLI buffer blow up long before thousands of zones, so we merge
+    /// consecutive segments into at most `maxZones` groups.
+    static let maxZones = 128
+
+    static func bitrateZones(curve: BitrateCurve, frameRate: Double) -> String? {
         guard frameRate.isFinite, frameRate > 0, curve.avgBitrate > 0,
               curve.segments.count > 1 else { return nil }
-        let zones = curve.segments.compactMap { segment -> String? in
-            let firstFrame = Int((segment.start * frameRate).rounded())
-            let endFrame = Int((segment.end * frameRate).rounded())
+
+        let groups = Self.mergeAdjacentSegments(curve.segments, into: maxZones)
+        let avg = Double(curve.avgBitrate)
+        let zones = groups.compactMap { group -> String? in
+            let firstFrame = Int((group.start * frameRate).rounded())
+            let endFrame = Int((group.end * frameRate).rounded())
             guard endFrame > firstFrame else { return nil }
-            let factor = Double(segment.bitrate) / Double(curve.avgBitrate)
+            let factor = group.bitrate / avg
             let weight = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), factor)
             return "\(firstFrame),\(endFrame - 1),b=\(weight)"
         }
         return zones.isEmpty ? nil : zones.joined(separator: "/")
+    }
+
+    private struct MergedZone {
+        let start: TimeInterval
+        let end: TimeInterval
+        let bitrate: Double      // duration-weighted average
+    }
+
+    private static func mergeAdjacentSegments(
+        _ segments: [BitrateSegment],
+        into maxCount: Int
+    ) -> [MergedZone] {
+        guard segments.count > maxCount else {
+            return segments.map { MergedZone(start: $0.start, end: $0.end, bitrate: Double($0.bitrate)) }
+        }
+        let step = (segments.count + maxCount - 1) / maxCount
+        var merged: [MergedZone] = []
+        var i = 0
+        while i < segments.count {
+            let end = min(i + step, segments.count)
+            let slice = segments[i..<end]
+            var totalDuration = 0.0
+            var weightedBits = 0.0
+            for s in slice {
+                let dur = s.end - s.start
+                totalDuration += dur
+                weightedBits += Double(s.bitrate) * dur
+            }
+            guard totalDuration > 0 else { i = end; continue }
+            merged.append(.init(
+                start: slice.first!.start,
+                end: slice.last!.end,
+                bitrate: weightedBits / totalDuration
+            ))
+            i = end
+        }
+        return merged
     }
 
     /// The ffmpeg command-line pieces that wrap the x265 params above.

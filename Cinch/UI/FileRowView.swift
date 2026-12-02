@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct FileRowView: View {
     @Binding var file: MediaFile
@@ -119,8 +120,7 @@ struct FileRowView: View {
             Label("完成", systemImage: "checkmark.circle.fill")
                 .font(.system(size: 12 * scale)).foregroundStyle(.green)
         case .failed(let err):
-            Label(errorDescription(err), systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12 * scale)).foregroundStyle(.red).lineLimit(1)
+            failureView(err)
         case .skipped:
             Label("已跳过", systemImage: "forward.fill")
                 .font(.system(size: 12 * scale)).foregroundStyle(.orange)
@@ -135,11 +135,36 @@ struct FileRowView: View {
     private func errorDescription(_ error: TranscodeError) -> String {
         switch error {
         case .probeFailed(let msg): "探测失败：\(msg.prefix(40))"
-        case .ffmpegFailed(let code, _): "FFmpeg 失败（\(code)）"
+        case .ffmpegFailed(let code, _, _): "FFmpeg 失败（\(code)）"
         case .vtInitFailed: "VideoToolbox 初始化失败"
         case .unsupportedSource(let msg): "不支持：\(msg)"
         case .cancelled: "已取消"
         case .unknown: "未知错误"
+        }
+    }
+
+    @ViewBuilder
+    private func failureView(_ err: TranscodeError) -> some View {
+        VStack(alignment: .leading, spacing: 4 * scale) {
+            Label(errorDescription(err), systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12 * scale)).foregroundStyle(.red).lineLimit(1)
+            if let detail = err.detailLine {
+                Text(detail)
+                    .font(.system(size: 11 * scale, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+            if let url = err.logURL {
+                HStack(spacing: 8) {
+                    Button("显示日志") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11 * scale))
+                    Button("用控制台打开") { NSWorkspace.shared.open(url) }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11 * scale))
+                }
+            }
         }
     }
 

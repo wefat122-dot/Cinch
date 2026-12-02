@@ -40,7 +40,7 @@ final class SystemNotifier: TranscodeNotifier, @unchecked Sendable {
     static func description(for error: TranscodeError) -> String {
         switch error {
         case .probeFailed: "探测失败"
-        case .ffmpegFailed(let code, _): "FFmpeg 失败（\(code)）"
+        case .ffmpegFailed(let code, _, _): "FFmpeg 失败（\(code)）"
         case .vtInitFailed: "VideoToolbox 初始化失败"
         case .unsupportedSource(let msg): "不支持：\(msg)"
         case .cancelled: "已取消"

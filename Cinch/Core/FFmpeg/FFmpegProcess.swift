@@ -30,6 +30,7 @@ enum FFmpegProcess {
             onStderrChunk?(data)
         }
 
+        let args = arguments
         return try await withCheckedThrowingContinuation { continuation in
             process.terminationHandler = { proc in
                 stderr.fileHandleForReading.readabilityHandler = nil
@@ -39,8 +40,13 @@ enum FFmpegProcess {
                 } else {
                     Task {
                         let tail = await errorAccumulator.tail(bytes: 4096)
+                        let logURL = FFmpegLogWriter.writeFailure(
+                            arguments: args, stderrTail: tail, exitCode: status
+                        )
                         continuation.resume(
-                            throwing: TranscodeError.ffmpegFailed(code: status, stderr: tail)
+                            throwing: TranscodeError.ffmpegFailed(
+                                code: status, stderr: tail, logURL: logURL
+                            )
                         )
                     }
                 }
