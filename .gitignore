@@ -51,3 +51,8 @@ AuthKey_*.p8
 # 取消注释下面两行表示不提交，让开发者各自构建
 # Cinch/Resources/ffmpeg
 # Cinch/Resources/ffprobe
+
+
+# x265 2-pass stats (生成在工作目录，应写到 tempDirectory)
+x265_2pass.log*
+*.stats
