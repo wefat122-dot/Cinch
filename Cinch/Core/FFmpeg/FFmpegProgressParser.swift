@@ -35,7 +35,7 @@ final class FFmpegProgressParser: @unchecked Sendable {
             latestSeconds = seconds
             latestTimeCode = Self.formatTime(seconds)
         }
-        if let spec = Self.capture(after: "fps=", in: line), let fps = Double(spec) {
+        if let spec = Self.capture(after: "fps=", in: line), let fps = Double(spec), fps > 0 {
             latestFPS = fps
         }
     }
@@ -57,7 +57,9 @@ final class FFmpegProgressParser: @unchecked Sendable {
 
     static func capture<S: StringProtocol>(after key: String, in line: S) -> String? {
         guard let range = line.range(of: key) else { return nil }
-        let tail = line[range.upperBound...]
+        // ffmpeg right-aligns numeric fields with leading spaces, e.g. `fps= 25` / `frame=  142`.
+        // Skip those so we read the value, not the padding.
+        let tail = line[range.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
         let spec = tail.prefix { !$0.isWhitespace }
         return spec.isEmpty ? nil : String(spec)
     }
