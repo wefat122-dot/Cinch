@@ -33,10 +33,22 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
         let transfer = job.input.metadata?.video.colorTransfer ?? "smpte2084"
         let matrix = job.input.metadata?.video.colorSpace ?? "bt2020nc"
 
+        let chain = VideoFilterBuilder.filterChain(
+            subtitlePlan: job.subtitlePlan,
+            scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
+            pixelFormat: "yuv420p10le"
+        )
+        defer {
+            for url in chain?.tempFiles ?? [] {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
         try await runPass(
             pass: 1, statsFile: statsFile, outputURL: nil,
             job: job, curve: curve, hdr10: hdr10,
             primaries: primaries, transfer: transfer, matrix: matrix,
+            filterString: chain?.filter,
             duration: duration, progress: progress
         )
 
@@ -44,6 +56,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             pass: 2, statsFile: statsFile, outputURL: outputURL,
             job: job, curve: curve, hdr10: hdr10,
             primaries: primaries, transfer: transfer, matrix: matrix,
+            filterString: chain?.filter,
             duration: duration, progress: progress
         )
 
@@ -61,6 +74,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
         primaries: String?,
         transfer: String?,
         matrix: String?,
+        filterString: String?,
         duration: TimeInterval,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws {
@@ -82,10 +96,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             statsFile: statsFile,
             outputURL: outputURL,
             preset: preset,
-            scaleFilter: VideoFilterBuilder.filterChain(
-                subtitlePlan: job.subtitlePlan,
-                scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video)
-            ),
+            scaleFilter: filterString,
             frameRate: frameRate,
             x265Params: x265Params
         )

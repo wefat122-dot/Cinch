@@ -23,7 +23,22 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
     ) async throws -> URL {
         let duration = job.input.metadata?.duration ?? 0
         let outputURL = tempDirectory.appendingPathComponent("cinch-\(job.id.uuidString).hevc")
-        let args = Self.buildArguments(job: job, curve: curve, outputURL: outputURL)
+
+        let chain = VideoFilterBuilder.filterChain(
+            subtitlePlan: job.subtitlePlan,
+            scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
+            pixelFormat: "p010le"
+        )
+        defer {
+            for url in chain?.tempFiles ?? [] {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        let args = Self.buildArguments(
+            job: job, curve: curve,
+            outputURL: outputURL, filterString: chain?.filter
+        )
         let parser = FFmpegProgressParser(totalDuration: duration)
         try await FFmpegProcess.run(
             arguments: args,
@@ -42,7 +57,12 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         return outputURL
     }
 
-    static func buildArguments(job: TranscodeJob, curve: BitrateCurve, outputURL: URL) -> [String] {
+    static func buildArguments(
+        job: TranscodeJob,
+        curve: BitrateCurve,
+        outputURL: URL,
+        filterString: String? = nil
+    ) -> [String] {
         let video = job.input.metadata?.video
         var args: [String] = [
             "-y", "-hide_banner",
@@ -67,11 +87,8 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         if video?.colorSpace != nil {
             args.append(contentsOf: ["-colorspace", video!.colorSpace ?? "bt2020nc"])
         }
-        if let filter = VideoFilterBuilder.filterChain(
-            subtitlePlan: job.subtitlePlan,
-            scaleFilter: job.input.resolution.scaleFilter(for: video)
-        ) {
-            args.append(contentsOf: ["-vf", filter])
+        if let filterString {
+            args.append(contentsOf: ["-vf", filterString])
         }
         args.append(contentsOf: ["-an", "-sn", "-f", "hevc", outputURL.path])
         return args

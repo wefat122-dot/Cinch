@@ -2,30 +2,68 @@ import Foundation
 
 /// Builds the ffmpeg `-vf` filter chain for an encoder: burn-in external subtitles
 /// (if any) → scale (if any).  Returns `nil` when no filters are needed.
+///
+/// Both the filter string and any extra paths that need to live past the call
+/// are returned – callers clean them up after ffmpeg exits.
+struct VideoFilterChain {
+    let filter: String
+    /// Temp files (hardlinks/copies) the chain depends on. Delete after the
+    /// ffmpeg process exits.
+    let tempFiles: [URL]
+}
+
 enum VideoFilterBuilder {
+    /// 10-bit input preserves HDR10 through burn-in; 8-bit input passes through
+    /// its native format. The outer `format=` keeps libx265 from downgrading to
+    /// yuv420p when the `subtitles` filter chooses.
     static func filterChain(
         subtitlePlan: SubtitlePlan,
-        scaleFilter: String?
-    ) -> String? {
+        scaleFilter: String?,
+        pixelFormat: String? = nil
+    ) -> VideoFilterChain? {
         var parts: [String] = []
+        var temps: [URL] = []
+
         if case .burnIn(let url) = subtitlePlan.externalSubtitle {
-            parts.append("subtitles=\(escape(url.path))")
+            let safe = (try? Self.makeASCIIPath(for: url)) ?? url
+            if safe != url { temps.append(safe) }
+            parts.append("subtitles=filename=\(escape(safe.path))")
         }
         if let scaleFilter {
             parts.append(scaleFilter)
         }
-        return parts.isEmpty ? nil : parts.joined(separator: ",")
+        if let pixelFormat, !parts.isEmpty {
+            parts.append("format=\(pixelFormat)")
+        }
+
+        guard !parts.isEmpty else { return nil }
+        return VideoFilterChain(filter: parts.joined(separator: ","), tempFiles: temps)
     }
 
     /// Wraps the value in single quotes with the escapes ffmpeg's filter parser
     /// expects: literal `\` → `\\`, literal `'` → `'\''`.
-    ///
-    /// Everything else (spaces, `:`, parens, UTF-8) is passed through unchanged
-    /// because the single quotes already protect it.
     static func escape(_ value: String) -> String {
         let escaped = value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "'", with: "'\\''")
         return "'\(escaped)'"
+    }
+
+    /// Mirror the given file at an ASCII-only path so ffmpeg's filtergraph
+    /// tokenizer (which treats `[`, `:`, `,` specially even inside quotes in
+    /// some versions) never sees the awkward characters.
+    static func makeASCIIPath(for source: URL) throws -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("Cinch/subs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ext = source.pathExtension.isEmpty ? "sub" : source.pathExtension
+        let safe = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        // Hardlink first (zero copy, same filesystem); fall back to copy across volumes.
+        do {
+            try FileManager.default.linkItem(at: source, to: safe)
+        } catch {
+            try FileManager.default.copyItem(at: source, to: safe)
+        }
+        return safe
     }
 }

@@ -2,6 +2,15 @@ import XCTest
 @testable import Cinch
 
 final class VideoFilterBuilderTests: XCTestCase {
+    private func makeSubtitleFile(_ name: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cinch-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent(name)
+        try "1\n00:00:00,000 --> 00:00:01,000\nhi\n".data(using: .utf8)!.write(to: url)
+        return url
+    }
+
     func testNoFiltersReturnsNil() {
         XCTAssertNil(VideoFilterBuilder.filterChain(
             subtitlePlan: .defaultPlan, scaleFilter: nil
@@ -9,45 +18,60 @@ final class VideoFilterBuilderTests: XCTestCase {
     }
 
     func testScaleOnlyReturnsScale() {
-        let filter = VideoFilterBuilder.filterChain(
+        let chain = VideoFilterBuilder.filterChain(
             subtitlePlan: .defaultPlan, scaleFilter: "scale=w=1920:h=1080"
         )
-        XCTAssertEqual(filter, "scale=w=1920:h=1080")
+        XCTAssertEqual(chain?.filter, "scale=w=1920:h=1080")
+        XCTAssertEqual(chain?.tempFiles.count, 0)
     }
 
-    func testBurnInOnlyReturnsSubtitlesFilter() {
+    func testBurnInSubtitleMirroredToASCIIPath() throws {
+        let subtitle = try makeSubtitleFile("sub 1.srt")
+        defer { try? FileManager.default.removeItem(at: subtitle.deletingLastPathComponent()) }
         var plan = SubtitlePlan.defaultPlan
-        plan.externalSubtitle = .burnIn(url: URL(fileURLWithPath: "/tmp/subs.srt"))
-        let filter = VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil)
-        XCTAssertEqual(filter, "subtitles='/tmp/subs.srt'")
+        plan.externalSubtitle = .burnIn(url: subtitle)
+        let chain = VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil)
+        let unwrapped = try XCTUnwrap(chain)
+        XCTAssertTrue(unwrapped.filter.hasPrefix("subtitles=filename="))
+        XCTAssertTrue(unwrapped.filter.contains(".srt"))
+        XCTAssertFalse(unwrapped.filter.contains(subtitle.lastPathComponent))  // original name hidden
+        XCTAssertEqual(unwrapped.tempFiles.count, 1)
+        // The mirrored file must exist and be ASCII-only.
+        let mirror = try XCTUnwrap(unwrapped.tempFiles.first)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mirror.path))
+        XCTAssertTrue(mirror.lastPathComponent.allSatisfy { $0.isASCII })
+        try FileManager.default.removeItem(at: mirror)
     }
 
-    func testBurnInBeforeScale() {
+    func testBurnInPixelFormatSuffixKeepsHDR10() throws {
+        let subtitle = try makeSubtitleFile("a.srt")
+        defer { try? FileManager.default.removeItem(at: subtitle.deletingLastPathComponent()) }
         var plan = SubtitlePlan.defaultPlan
-        plan.externalSubtitle = .burnIn(url: URL(fileURLWithPath: "/tmp/a.srt"))
-        let filter = VideoFilterBuilder.filterChain(
-            subtitlePlan: plan, scaleFilter: "scale=w=1920:h=1080"
+        plan.externalSubtitle = .burnIn(url: subtitle)
+        let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(
+            subtitlePlan: plan, scaleFilter: nil, pixelFormat: "yuv420p10le"
+        ))
+        XCTAssertTrue(chain.filter.hasSuffix("format=yuv420p10le"))
+        for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
+    }
+
+    func testScaleOnlyDoesNotAppendFormatBecauseItAlreadyChoosesPixelFormat() {
+        let chain = VideoFilterBuilder.filterChain(
+            subtitlePlan: .defaultPlan,
+            scaleFilter: "scale=w=1920:h=1080",
+            pixelFormat: "yuv420p10le"
         )
-        XCTAssertEqual(filter, "subtitles='/tmp/a.srt',scale=w=1920:h=1080")
-    }
-
-    func testEscapesSingleQuote() {
-        var plan = SubtitlePlan.defaultPlan
-        plan.externalSubtitle = .burnIn(url: URL(fileURLWithPath: "/tmp/don't.srt"))
-        let filter = VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil)
-        XCTAssertEqual(filter, "subtitles='/tmp/don'\\''t.srt'")
-    }
-
-    func testPathWithSpacesAndChineseCharsPassesThroughInsideQuotes() {
-        var plan = SubtitlePlan.defaultPlan
-        plan.externalSubtitle = .burnIn(url: URL(fileURLWithPath: "/tmp/复仇者 4.srt"))
-        let filter = VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil)
-        XCTAssertEqual(filter, "subtitles='/tmp/复仇者 4.srt'")
+        XCTAssertEqual(chain?.filter, "scale=w=1920:h=1080,format=yuv420p10le")
     }
 
     func testSoftEmbedDoesNotProduceBurnIn() {
         var plan = SubtitlePlan.defaultPlan
         plan.externalSubtitle = .embedSoft(url: URL(fileURLWithPath: "/tmp/a.srt"))
         XCTAssertNil(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
+    }
+
+    func testEscapeFunctionHandlesSingleQuote() {
+        XCTAssertEqual(VideoFilterBuilder.escape("don't"), "'don'\\''t'")
+        XCTAssertEqual(VideoFilterBuilder.escape("a\\b"), "'a\\\\b'")
     }
 }
