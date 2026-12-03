@@ -21,6 +21,18 @@ if [ ${#MISSING[@]} -gt 0 ]; then
     exit 1
 fi
 
+# libass lives under Homebrew; FFmpeg needs its pkg-config files and headers.
+BREW_PREFIX="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
+export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/opt/libass/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+for lib in libass freetype2 fribidi harfbuzz; do
+    if ! pkg-config --exists "$lib" 2>/dev/null; then
+        echo "Missing pkg-config for $lib; install with:" >&2
+        echo "  brew install libass fribidi freetype harfbuzz" >&2
+        exit 1
+    fi
+done
+
 echo "Build dir: $WORKDIR"
 echo "Install prefix: $PREFIX"
 mkdir -p "$WORKDIR"
@@ -55,8 +67,10 @@ cd "$WORKDIR/ffmpeg"
     --disable-debug --enable-stripping \
     --enable-videotoolbox \
     --enable-gpl --enable-libx265 \
-    --extra-cflags="-I$PREFIX/include" \
-    --extra-ldflags="-L$PREFIX/lib" \
+    --enable-libass \
+    --pkg-config-flags=--static \
+    --extra-cflags="-I$PREFIX/include -I$BREW_PREFIX/include" \
+    --extra-ldflags="-L$PREFIX/lib -L$BREW_PREFIX/lib" \
     --extra-libs="-lc++" \
     --disable-ffplay --disable-doc \
     --disable-network \
