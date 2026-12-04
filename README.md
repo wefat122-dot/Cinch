@@ -2,7 +2,7 @@
 
 > macOS 上的 4K HDR 视频转码工具。拖入视频 → 滑一下目标体积 → 得到 ≤5GB 的 HDR10 MP4，画质接近原片。
 
-**状态**：开发中（v0.0.4） · **目标平台**：macOS 15+ (Apple Silicon only)
+**状态**：开发中（v0.0.5） · **目标平台**：macOS 15+ (Apple Silicon only)
 
 ---
 
