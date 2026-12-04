@@ -37,22 +37,57 @@ echo "Build dir: $WORKDIR"
 echo "Install prefix: $PREFIX"
 mkdir -p "$WORKDIR"
 
-# --- x265 ---------------------------------------------------------------------
+# --- x265 (multi-bit-depth: 8 + 10 + 12) --------------------------------------
+# Needed so that libx265 accepts yuv420p10le (HDR10) and not only yuv420p.
+# Build order per x265 upstream docs: 12-bit → 10-bit → 8-bit (which links the
+# others in), then static-merge the three into one libx265.a.
 if [ ! -d "$WORKDIR/x265" ]; then
     git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git "$WORKDIR/x265"
 fi
-mkdir -p "$WORKDIR/x265/build"
-cd "$WORKDIR/x265/build"
-cmake -G "Unix Makefiles" \
+cd "$WORKDIR/x265"
+rm -rf build-12bit build-10bit build-8bit
+
+mkdir build-12bit && cd build-12bit
+cmake -G "Unix Makefiles" ../source \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DHIGH_BIT_DEPTH=ON -DMAIN12=ON \
+    -DEXPORT_C_API=OFF \
+    -DENABLE_SHARED=OFF -DENABLE_CLI=OFF \
+    -DENABLE_HDR10_PLUS=OFF
+make -j"$JOBS"
+cd ..
+
+mkdir build-10bit && cd build-10bit
+cmake -G "Unix Makefiles" ../source \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DHIGH_BIT_DEPTH=ON \
+    -DEXPORT_C_API=OFF \
+    -DENABLE_SHARED=OFF -DENABLE_CLI=OFF \
+    -DENABLE_HDR10_PLUS=OFF
+make -j"$JOBS"
+cd ..
+
+mkdir build-8bit && cd build-8bit
+ln -sf ../build-10bit/libx265.a libx265_main10.a
+ln -sf ../build-12bit/libx265.a libx265_main12.a
+cmake -G "Unix Makefiles" ../source \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DENABLE_SHARED=OFF \
-    -DENABLE_CLI=OFF \
-    -DENABLE_HDR10_PLUS=OFF \
-    ../source
+    -DEXTRA_LIB="x265_main10.a;x265_main12.a" \
+    -DEXTRA_LINK_FLAGS=-L. \
+    -DLINKED_10BIT=ON -DLINKED_12BIT=ON \
+    -DENABLE_SHARED=OFF -DENABLE_CLI=OFF \
+    -DENABLE_HDR10_PLUS=OFF
 make -j"$JOBS"
-make install
+# Merge the three .a files into one.
+mv libx265.a libx265_main.a
+libtool -static -o libx265.a libx265_main.a libx265_main10.a libx265_main12.a
+make install                         # installs headers + libx265.pc
+cp libx265.a "$PREFIX/lib/libx265.a"  # overwrite with the merged archive
+cd "$WORKDIR"
 
 # --- ffmpeg -------------------------------------------------------------------
 if [ ! -d "$WORKDIR/ffmpeg" ]; then
