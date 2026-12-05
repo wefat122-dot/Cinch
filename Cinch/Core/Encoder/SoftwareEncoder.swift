@@ -42,26 +42,41 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
             for url in chain?.tempFiles ?? [] {
                 try? FileManager.default.removeItem(at: url)
             }
+            Self.removeStatsFiles(for: statsFile)
         }
 
-        try await runPass(
-            pass: 1, statsFile: statsFile, outputURL: nil,
-            job: job, curve: curve, hdr10: hdr10,
-            primaries: primaries, transfer: transfer, matrix: matrix,
-            filterString: chain?.filter,
-            duration: duration, progress: progress
-        )
+        do {
+            try await runPass(
+                pass: 1, statsFile: statsFile, outputURL: nil,
+                job: job, curve: curve, hdr10: hdr10,
+                primaries: primaries, transfer: transfer, matrix: matrix,
+                filterString: chain?.filter,
+                duration: duration, progress: progress
+            )
 
-        try await runPass(
-            pass: 2, statsFile: statsFile, outputURL: outputURL,
-            job: job, curve: curve, hdr10: hdr10,
-            primaries: primaries, transfer: transfer, matrix: matrix,
-            filterString: chain?.filter,
-            duration: duration, progress: progress
-        )
-
-        try? FileManager.default.removeItem(at: statsFile)
+            try await runPass(
+                pass: 2, statsFile: statsFile, outputURL: outputURL,
+                job: job, curve: curve, hdr10: hdr10,
+                primaries: primaries, transfer: transfer, matrix: matrix,
+                filterString: chain?.filter,
+                duration: duration, progress: progress
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
+        }
         return outputURL
+    }
+
+    /// x265 writes `<stats>`, `<stats>.cutree` and `.temp` variants of both; the
+    /// cutree file alone can reach several GB on a feature-length 4K source.
+    static func removeStatsFiles(for statsFile: URL) {
+        let dir = statsFile.deletingLastPathComponent()
+        let prefix = statsFile.lastPathComponent
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        for name in names where name.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     private func runPass(

@@ -32,6 +32,17 @@ final class MP4MuxerTests: XCTestCase {
         XCTAssertTrue(args.contains(output.path))
     }
 
+    func testVideoIsTaggedHvc1ForAppleDevices() {
+        let args = MP4Muxer.buildArguments(
+            videoURL: video, frameRate: 24,
+            sourceURL: source, outputURL: output,
+            audioPlan: [], subtitlePlan: .defaultPlan,
+            subtitleTracks: []
+        )
+        let tagIndex = try? XCTUnwrap(args.firstIndex(of: "-tag:v:0"))
+        XCTAssertEqual(tagIndex.map { args[$0 + 1] }, "hvc1")
+    }
+
     func testPassthroughAudioCopy() {
         let plan = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 0),
                                   include: true, action: .passthrough)

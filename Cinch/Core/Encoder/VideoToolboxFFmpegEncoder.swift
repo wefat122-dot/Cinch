@@ -40,21 +40,37 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
             outputURL: outputURL, filterString: chain?.filter
         )
         let parser = FFmpegProgressParser(totalDuration: duration)
-        try await FFmpegProcess.run(
-            arguments: args,
-            ffmpegURL: ffmpegURL,
-            onStderrChunk: { chunk in
-                parser.append(chunk)
-                progress(.init(
-                    pass: 1,
-                    fraction: parser.fractionComplete,
-                    bytesWritten: nil,
-                    fps: parser.fps,
-                    timeCode: parser.timeCode
-                ))
+        do {
+            try await FFmpegProcess.run(
+                arguments: args,
+                ffmpegURL: ffmpegURL,
+                onStderrChunk: { chunk in
+                    parser.append(chunk)
+                    progress(.init(
+                        pass: 1,
+                        fraction: parser.fractionComplete,
+                        bytesWritten: nil,
+                        fps: parser.fps,
+                        timeCode: parser.timeCode
+                    ))
+                }
+            )
+            if let hdr10 = job.input.metadata?.video.hdr10Metadata {
+                try Self.restoreHDR10Metadata(hdr10, in: outputURL)
             }
-        )
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
+        }
         return outputURL
+    }
+
+    /// hevc_videotoolbox drops mastering display / CLL side data; write it back as SEI.
+    private static func restoreHDR10Metadata(_ hdr10: HDR10Metadata, in url: URL) throws {
+        let patched = url.appendingPathExtension("sei")
+        defer { try? FileManager.default.removeItem(at: patched) }
+        try HEVCSEIInjector.inject(sei: HEVCSEIInjector.seiNAL(for: hdr10), input: url, output: patched)
+        _ = try FileManager.default.replaceItemAt(url, withItemAt: patched)
     }
 
     static func buildArguments(

@@ -3,6 +3,50 @@ import Foundation
 /// Probes a media file with ffprobe and parses the JSON into `MediaMetadata`.
 enum Probe {
     static func probe(url: URL, ffprobeURL: URL? = nil) async throws -> MediaMetadata {
+        let metadata = try await probeStreams(url: url, ffprobeURL: ffprobeURL)
+        return await withFrameHDR10Fallback(metadata, url: url, ffprobeURL: ffprobeURL)
+    }
+
+    /// Many HDR10 releases only carry mastering display / CLL as per-frame SEI, not in the
+    /// container's stream header. Read the first frame when the stream level has nothing.
+    private static func withFrameHDR10Fallback(
+        _ metadata: MediaMetadata, url: URL, ffprobeURL: URL?
+    ) async -> MediaMetadata {
+        guard metadata.video.hdr10Metadata == nil, metadata.video.colorTransfer == "smpte2084" else {
+            return metadata
+        }
+        let args = [
+            "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+            "-show_frames", "-show_entries", "frame=side_data_list", "-of", "json", url.path
+        ]
+        guard let data = try? await FFprobeProcess.run(arguments: args, ffprobeURL: ffprobeURL),
+              let hdr10 = parseFirstFrameHDR10(data) else {
+            return metadata
+        }
+        let v = metadata.video
+        let video = VideoStream(
+            codec: v.codec, width: v.width, height: v.height, frameRate: v.frameRate,
+            bitDepth: v.bitDepth, pixelFormat: v.pixelFormat,
+            colorPrimaries: v.colorPrimaries, colorTransfer: v.colorTransfer, colorSpace: v.colorSpace,
+            hdr10Metadata: hdr10
+        )
+        return MediaMetadata(
+            duration: metadata.duration, fileSize: metadata.fileSize, container: metadata.container,
+            video: video, audioTracks: metadata.audioTracks,
+            subtitleTracks: metadata.subtitleTracks, chapters: metadata.chapters
+        )
+    }
+
+    static func parseFirstFrameHDR10(_ data: Data) -> HDR10Metadata? {
+        struct Output: Decodable {
+            struct Frame: Decodable { let side_data_list: [FFprobeSideData]? }
+            let frames: [Frame]?
+        }
+        guard let output = try? JSONDecoder().decode(Output.self, from: data) else { return nil }
+        return extractHDR10(from: output.frames?.first?.side_data_list)
+    }
+
+    private static func probeStreams(url: URL, ffprobeURL: URL?) async throws -> MediaMetadata {
         let args = [
             "-v", "error",
             "-print_format", "json",
@@ -21,7 +65,6 @@ enum Probe {
            metadata.video.frameRate > 0, !metadata.video.pixelFormat.isEmpty,
            metadata.audioTracks.allSatisfy({ !$0.codec.isEmpty && $0.channels > 0 && $0.sampleRate > 0 }),
            metadata.subtitleTracks.allSatisfy({ !$0.codec.isEmpty }),
-           metadata.video.colorTransfer != "smpte2084" || metadata.video.hdr10Metadata != nil,
            ["matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2"].contains(metadata.container) {
             return metadata
         }

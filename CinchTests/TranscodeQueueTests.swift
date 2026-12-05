@@ -3,6 +3,12 @@ import XCTest
 
 @MainActor
 final class TranscodeQueueTests: XCTestCase {
+    private var outputs: [URL] = []
+
+    override func tearDown() async throws {
+        outputs.forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+
     private func dummyFile(name: String) -> MediaFile {
         let url = URL(fileURLWithPath: "/tmp/\(name).mkv")
         let metadata = MediaMetadata(
@@ -20,10 +26,10 @@ final class TranscodeQueueTests: XCTestCase {
 
     private func job(name: String) -> TranscodeJob {
         let file = dummyFile(name: name)
-        return TranscodeJob(
-            input: file,
-            outputURL: URL(fileURLWithPath: "/tmp/\(name).out.mp4")
-        )
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cinch-queue-test-\(UUID().uuidString)-\(name).mp4")
+        outputs.append(output)
+        return TranscodeJob(input: file, outputURL: output)
     }
 
     func testEmptyQueueStopsImmediately() async {
@@ -117,7 +123,9 @@ private struct NoopMuxer: MuxerInvoking {
         audioPlan: [AudioTrackPlan], subtitlePlan: SubtitlePlan,
         subtitleTracks: [SubtitleTrack],
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
-    ) async throws {}
+    ) async throws {
+        FileManager.default.createFile(atPath: outputURL.path, contents: Data())
+    }
 }
 
 private struct NoopScanner: ComplexityScanning {

@@ -2,8 +2,8 @@ import Foundation
 
 /// Runs `ffmpeg` with streaming stderr access for progress parsing.
 ///
-/// Call `run(arguments:onStderrChunk:)` with a closure that receives raw stderr chunks;
-/// forward them to `FFmpegProgressParser` to get a `Double` 0–1 progress value.
+/// Cancelling the calling task terminates the child process and throws
+/// `TranscodeError.cancelled`.
 enum FFmpegProcess {
     @discardableResult
     static func run(
@@ -12,6 +12,7 @@ enum FFmpegProcess {
         standardOutput: FileHandle = .nullDevice,
         onStderrChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> Int32 {
+        try Task.checkCancellation()
         let url = try ffmpegURL ?? FFmpegBinary.ffmpeg()
 
         let process = Process()
@@ -26,53 +27,65 @@ enum FFmpegProcess {
         stderr.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            Task { await errorAccumulator.append(data) }
+            errorAccumulator.append(data)
             onStderrChunk?(data)
         }
 
+        let handle = ChildProcessHandle()
         let args = arguments
-        return try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { proc in
-                stderr.fileHandleForReading.readabilityHandler = nil
-                let status = proc.terminationStatus
-                if status == 0 {
-                    continuation.resume(returning: status)
-                } else {
-                    Task {
-                        let tail = await errorAccumulator.tail(bytes: 4096)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { proc in
+                    ProcessRegistry.shared.unregister(proc)
+                    stderr.fileHandleForReading.readabilityHandler = nil
+                    if let rest = try? stderr.fileHandleForReading.readToEnd(), !rest.isEmpty {
+                        errorAccumulator.append(rest)
+                        onStderrChunk?(rest)
+                    }
+                    let status = proc.terminationStatus
+                    if handle.isCancelled {
+                        continuation.resume(throwing: TranscodeError.cancelled)
+                    } else if status == 0 {
+                        continuation.resume(returning: status)
+                    } else {
+                        let tail = errorAccumulator.tail(bytes: 4096)
                         let logURL = FFmpegLogWriter.writeFailure(
                             arguments: args, stderrTail: tail, exitCode: status
                         )
                         continuation.resume(
-                            throwing: TranscodeError.ffmpegFailed(
-                                code: status, stderr: tail, logURL: logURL
-                            )
+                            throwing: TranscodeError.ffmpegFailed(code: status, stderr: tail, logURL: logURL)
                         )
                     }
                 }
+                do {
+                    try process.run()
+                    ProcessRegistry.shared.register(process)
+                    if !handle.attach(process) { ChildProcessHandle.stop(process) }
+                } catch {
+                    stderr.fileHandleForReading.readabilityHandler = nil
+                    continuation.resume(throwing: error)
+                }
             }
-            do {
-                try process.run()
-            } catch {
-                stderr.fileHandleForReading.readabilityHandler = nil
-                continuation.resume(throwing: error)
-            }
+        } onCancel: {
+            handle.cancel()
         }
     }
 }
 
-private actor ErrorAccumulator {
+private final class ErrorAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
     private var buffer = Data()
 
     func append(_ data: Data) {
-        buffer.append(data)
-        if buffer.count > 16_384 {
-            buffer = buffer.suffix(8_192)
+        lock.withLock {
+            buffer.append(data)
+            if buffer.count > 16_384 {
+                buffer = buffer.suffix(8_192)
+            }
         }
     }
 
     func tail(bytes: Int) -> String {
-        let slice = buffer.suffix(bytes)
-        return String(data: slice, encoding: .utf8) ?? ""
+        lock.withLock { String(decoding: buffer.suffix(bytes), as: UTF8.self) }
     }
 }

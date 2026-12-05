@@ -79,6 +79,29 @@ final class ProbeTests: XCTestCase {
         XCTAssertTrue(metadata.subtitleTracks[0].isDefault)
     }
 
+    func testFirstFrameHDR10FallbackParsesSideData() throws {
+        let json = """
+        {"frames":[{"side_data_list":[
+          {"side_data_type":"Mastering display metadata",
+           "red_x":"35400/50000","red_y":"14600/50000","green_x":"8500/50000","green_y":"39850/50000",
+           "blue_x":"6550/50000","blue_y":"2300/50000","white_point_x":"15635/50000","white_point_y":"16450/50000",
+           "min_luminance":"1/10000","max_luminance":"10000000/10000"},
+          {"side_data_type":"Content light level metadata","max_content":0,"max_average":0}
+        ]}]}
+        """
+        let hdr = try XCTUnwrap(Probe.parseFirstFrameHDR10(Data(json.utf8)))
+        XCTAssertEqual(hdr.displayPrimariesRed.x, 35400)
+        XCTAssertEqual(hdr.displayPrimariesGreen.y, 39850)
+        XCTAssertEqual(hdr.minLuminance, 1)
+        XCTAssertEqual(hdr.maxCLL, 0)
+        XCTAssertEqual(hdr.maxFALL, 0)
+    }
+
+    func testFirstFrameFallbackWithoutMasteringReturnsNil() {
+        XCTAssertNil(Probe.parseFirstFrameHDR10(Data(#"{"frames":[{"side_data_list":[]}]}"#.utf8)))
+        XCTAssertNil(Probe.parseFirstFrameHDR10(Data(#"{"frames":[]}"#.utf8)))
+    }
+
     func testFrameRateParses2398() {
         XCTAssertEqual(Probe.parseFrameRate("24000/1001"), 23.976, accuracy: 0.001)
         XCTAssertEqual(Probe.parseFrameRate("30/1"), 30.0, accuracy: 0.001)

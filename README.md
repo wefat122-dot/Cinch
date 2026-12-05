@@ -2,7 +2,7 @@
 
 > macOS 上的 4K HDR 视频转码工具。拖入视频 → 滑一下目标体积 → 得到 ≤5GB 的 HDR10 MP4，画质接近原片。
 
-**状态**：开发中（v0.0.5） · **目标平台**：macOS 15+ (Apple Silicon only)
+**状态**：开发中（v0.0.6） · **目标平台**：macOS 15+ (Apple Silicon only)
 
 ---
 
@@ -25,17 +25,17 @@
 | 容器 | MP4 |
 | 视频编码 | HEVC 10-bit Main10 |
 | HDR | HDR10（含静态元数据透传） |
-| 两档编码 | ⚡ 快速（VideoToolbox 硬件 + 智能 ABR）<br>💎 精准（x265 slow + 2-pass） |
+| 两档编码 | 快速（VideoToolbox 硬件编码，平均码率）<br>精准（x265 slow 两遍编码，按场景复杂度分配码率） |
 | 音频智能 | TrueHD/Atmos 自动降混为 Dolby 立体声省空间 |
-| 字幕 | 内嵌字幕全部保留，默认轨自动显示 |
-| 批量 | 支持队列，串行处理，失败自动跳过 |
-| 体积控制 | 严格 ≤ 用户设定上限，误差 < 0.5% |
+| 字幕 | 内嵌文本字幕保留，外挂字幕可软封装或烧录 |
+| 批量 | 支持队列，串行处理，失败自动跳过，可随时停止 |
+| 体积控制 | 按目标体积分配码率（编码后尚未校验实际体积） |
 
 ## 技术栈
 
 - Swift 6 + SwiftUI
 - AVFoundation + VideoToolbox（硬件编码）
-- 内嵌 ffmpeg 7.1 + libx265（软件编码，静态二进制 ~15MB）
+- 内嵌 ffmpeg 7.1 + libx265（8/10/12-bit）+ libass，约 31MB；目前动态链接 Homebrew 的 libass，需在装有 Homebrew 依赖的 Mac 上运行
 - xcodegen 管理 Xcode 项目配置
 
 ## 快速开始（开发者）

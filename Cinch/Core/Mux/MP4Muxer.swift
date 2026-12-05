@@ -26,8 +26,9 @@ enum MP4Muxer {
             args.append(contentsOf: ["-i", url.path])
         }
 
-        // Video: from the encoded raw HEVC (input #0), copy.
-        args.append(contentsOf: ["-map", "0:v:0", "-c:v:0", "copy"])
+        // Video: from the encoded raw HEVC (input #0), copy. AVFoundation only plays
+        // HEVC-in-MP4 tagged `hvc1`; ffmpeg defaults to `hev1` on stream copy.
+        args.append(contentsOf: ["-map", "0:v:0", "-c:v:0", "copy", "-tag:v:0", "hvc1"])
 
         // Audio: each included plan takes the matching stream from input #1.
         var outputAudioIndex = 0
@@ -98,7 +99,8 @@ enum MP4Muxer {
         args.append("-movflags")
         args.append("+faststart")
 
-        args.append(outputURL.path)
+        // Explicit format: the session writes to a `.part` path first.
+        args.append(contentsOf: ["-f", "mp4", outputURL.path])
         return args
     }
 

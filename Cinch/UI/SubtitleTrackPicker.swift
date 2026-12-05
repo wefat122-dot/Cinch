@@ -61,34 +61,36 @@ struct SubtitleTrackPicker: View {
     @ViewBuilder
     private var externalSubtitleControls: some View {
         HStack(spacing: 8) {
-            Text("外挂")
-                .font(.caption).foregroundStyle(.secondary)
-            Button(externalLabel) { pickExternalSubtitle() }
+            switch plan.externalSubtitle {
+            case .none:
+                Menu("添加外挂字幕") {
+                    Button("软字幕（播放时可开关）…") { pickExternalSubtitle(burnIn: false) }
+                    Button("烧录到画面（无法关闭）…") { pickExternalSubtitle(burnIn: true) }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            case .embedSoft(let url):
+                externalLabel(url: url, mode: "软字幕")
+            case .burnIn(let url):
+                externalLabel(url: url, mode: "烧录")
+            }
+        }
+        .font(.caption)
+    }
+
+    private func externalLabel(url: URL, mode: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "captions.bubble")
+                .foregroundStyle(.secondary)
+            Text("外挂（\(mode)）：\(url.lastPathComponent)")
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Button("移除") { plan.externalSubtitle = .none }
                 .buttonStyle(.link)
-            if case .embedSoft(let url) = plan.externalSubtitle {
-                Text(url.lastPathComponent).font(.caption).lineLimit(1)
-                Button("移除") {
-                    plan.externalSubtitle = .none
-                }.buttonStyle(.link)
-            }
-            if case .burnIn(let url) = plan.externalSubtitle {
-                Text(url.lastPathComponent).font(.caption).lineLimit(1)
-                Button("移除") {
-                    plan.externalSubtitle = .none
-                }.buttonStyle(.link)
-            }
         }
     }
 
-    private var externalLabel: String {
-        switch plan.externalSubtitle {
-        case .none: "添加 .srt / .ass…"
-        case .embedSoft: "软封装中"
-        case .burnIn: "烧录中"
-        }
-    }
-
-    private func pickExternalSubtitle() {
+    private func pickExternalSubtitle(burnIn: Bool) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -96,21 +98,8 @@ struct SubtitleTrackPicker: View {
             UTType(filenameExtension: "srt") ?? .plainText,
             UTType(filenameExtension: "ass") ?? .plainText
         ]
+        panel.prompt = burnIn ? "烧录" : "添加"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let alert = NSAlert()
-        alert.messageText = "外挂字幕方式"
-        alert.informativeText = "软封装：和内嵌字幕一样可切换 / 关闭。\n烧录：永久画在画面上。"
-        alert.addButton(withTitle: "软封装")
-        alert.addButton(withTitle: "烧录")
-        alert.addButton(withTitle: "取消")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            plan.externalSubtitle = .embedSoft(url: url)
-        case .alertSecondButtonReturn:
-            plan.externalSubtitle = .burnIn(url: url)
-        default:
-            break
-        }
+        plan.externalSubtitle = burnIn ? .burnIn(url: url) : .embedSoft(url: url)
     }
 }

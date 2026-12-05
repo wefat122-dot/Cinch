@@ -90,6 +90,38 @@ struct TranscodeSession: Sendable {
             throw TranscodeError.probeFailed("metadata missing – probe before enqueueing")
         }
 
+        // Mux into a sibling `.part` file and rename on success, so a cancelled or
+        // failed run never leaves a truncated MP4 under the final name.
+        let partialOutput = job.outputURL.appendingPathExtension("part")
+        var rawVideo: URL?
+        do {
+            try await runStages(
+                job: job, metadata: metadata, partialOutput: partialOutput,
+                rawVideo: &rawVideo, onProgress: onProgress
+            )
+            try Task.checkCancellation()
+            let fm = FileManager.default
+            if fm.fileExists(atPath: job.outputURL.path) {
+                try fm.removeItem(at: job.outputURL)
+            }
+            try fm.moveItem(at: partialOutput, to: job.outputURL)
+        } catch {
+            if let rawVideo { try? FileManager.default.removeItem(at: rawVideo) }
+            try? FileManager.default.removeItem(at: partialOutput)
+            if error is CancellationError { throw TranscodeError.cancelled }
+            throw error
+        }
+        if let rawVideo { try? FileManager.default.removeItem(at: rawVideo) }
+        return job.outputURL
+    }
+
+    private func runStages(
+        job: TranscodeJob,
+        metadata: MediaMetadata,
+        partialOutput: URL,
+        rawVideo: inout URL?,
+        onProgress: @Sendable @escaping (TranscodeProgress) -> Void
+    ) async throws {
         onProgress(.init(stage: .analyzing, fraction: 0, fps: nil, timeCode: nil))
         let complexity = try await scanner.scan(
             url: job.input.url, duration: metadata.duration
@@ -97,6 +129,7 @@ struct TranscodeSession: Sendable {
             onProgress(.init(stage: .analyzing, fraction: fraction, fps: fps, timeCode: time))
         }
 
+        try Task.checkCancellation()
         let subtitleTracks = metadata.subtitleTracks
         let textCount = SubtitlePlanner.includedTracks(from: subtitleTracks).count
 
@@ -110,7 +143,7 @@ struct TranscodeSession: Sendable {
         )
 
         let totalPasses = self.totalPasses
-        let rawVideo = try await encoder.encode(job: job, curve: budget) { ep in
+        let encoded = try await encoder.encode(job: job, curve: budget) { ep in
             onProgress(.init(
                 stage: .encoding(pass: ep.pass, totalPasses: totalPasses),
                 fraction: ep.fraction,
@@ -118,22 +151,21 @@ struct TranscodeSession: Sendable {
                 timeCode: ep.timeCode
             ))
         }
+        rawVideo = encoded
 
+        try Task.checkCancellation()
         onProgress(.init(stage: .muxing, fraction: 0, fps: nil, timeCode: nil))
         try await muxer.mux(
-            rawVideo: rawVideo,
+            rawVideo: encoded,
             frameRate: metadata.video.frameRate,
             duration: metadata.duration,
             sourceURL: job.input.url,
-            outputURL: job.outputURL,
+            outputURL: partialOutput,
             audioPlan: job.audioPlan,
             subtitlePlan: job.subtitlePlan,
             subtitleTracks: subtitleTracks
         ) { fraction, fps, time in
             onProgress(.init(stage: .muxing, fraction: fraction, fps: fps, timeCode: time))
         }
-
-        try? FileManager.default.removeItem(at: rawVideo)
-        return job.outputURL
     }
 }

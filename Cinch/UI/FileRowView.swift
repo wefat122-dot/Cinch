@@ -3,151 +3,231 @@ import AppKit
 
 struct FileRowView: View {
     @Binding var file: MediaFile
-    let onRemove: () -> Void
+    let isCurrent: Bool
+    let estimate: BitrateEstimate?
     var scale: CGFloat = 1
-    var settingsDisabled = false
+    let onRemove: () -> Void
+    let onRetry: () -> Void
+
+    @State private var showsSettings = false
+
+    /// Settings are editable until this file starts; queued files stay editable during a run.
+    private var settingsLocked: Bool {
+        switch file.state {
+        case .running, .completed: true
+        default: isCurrent
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10 * scale) {
             header
-
-            stateView
-
-            if file.metadata != nil {
+            statusView
+            if file.metadata != nil, !file.isCompleted {
                 Divider()
-                VStack(alignment: .leading, spacing: 10 * scale) {
-                    Picker("分辨率上限", selection: $file.resolution) {
-                        ForEach(OutputResolution.allCases, id: \.self) { resolution in
-                            Text(resolution.label).tag(resolution)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    AudioTrackPicker(plans: $file.audioPlan)
-                    SubtitleTrackPicker(plan: $file.subtitlePlan,
-                                        tracks: file.metadata?.subtitleTracks ?? [])
-                }
-                .disabled(settingsDisabled)
+                settingsSection
             }
         }
-        .padding(.vertical, 10 * scale)
-        .padding(.horizontal, 12 * scale)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 12 * scale)
+        .padding(.horizontal, 14 * scale)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            if isCurrent {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1.5)
+            }
+        }
+        .contextMenu { contextMenuItems }
     }
+
+    // MARK: - Header
 
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "film")
-                .font(.title2)
+                .font(.system(size: 22 * scale))
                 .foregroundStyle(.secondary)
-                .padding(.top, 2)
+                .frame(width: 28 * scale)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(file.displayName)
-                    .font(.system(size: 14 * scale, weight: .medium))
-                    .lineLimit(1).truncationMode(.middle)
-
+                HStack(spacing: 8) {
+                    Text(file.displayName)
+                        .font(.system(size: 14 * scale, weight: .semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    if let badge = dynamicRangeBadge {
+                        Text(badge)
+                            .font(.system(size: 10 * scale, weight: .semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                    }
+                }
                 Text(summaryLine)
                     .font(.system(size: 12 * scale))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-
+                if let estimate, !file.isCompleted {
+                    estimateLine(estimate)
+                }
             }
 
             Spacer(minLength: 8)
 
-            Button {
-                onRemove()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
+            trailingActions
+        }
+    }
+
+    @ViewBuilder
+    private func estimateLine(_ estimate: BitrateEstimate) -> some View {
+        let text = String(format: "预计视频码率 %.1f Mbps", estimate.mbps)
+        if estimate.exceedsSource {
+            Label("目标体积大于源文件，转码不会让它变小。可调小目标体积", systemImage: "info.circle")
+                .font(.system(size: 11 * scale))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        } else if estimate.isLow {
+            Label(text + "，偏低，画质会明显下降。可调大目标体积或降低分辨率", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11 * scale))
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else {
+            Text(text)
+                .font(.system(size: 11 * scale))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    @ViewBuilder
+    private var trailingActions: some View {
+        HStack(spacing: 10) {
+            switch file.state {
+            case .analyzing:
+                ProgressView().controlSize(.small)
+            case .completed(let output):
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([output])
+                } label: {
+                    Label("在 Finder 中显示", systemImage: "magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+            case .failed:
+                Button(action: onRetry) {
+                    Label("重试", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+            default:
+                EmptyView()
             }
-            .buttonStyle(.plain)
+
+            if !isCurrent {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 15 * scale))
+                }
+                .buttonStyle(.plain)
+                .help("从列表中移除")
+            }
+        }
+        .font(.system(size: 12 * scale))
+    }
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        Button("在 Finder 中显示源文件") {
+            NSWorkspace.shared.activateFileViewerSelecting([file.url])
+        }
+        if case .completed(let output) = file.state {
+            Button("在 Finder 中显示输出文件") {
+                NSWorkspace.shared.activateFileViewerSelecting([output])
+            }
+            Button("打开输出文件") { NSWorkspace.shared.open(output) }
+        }
+        if case .failed = file.state {
+            Button("重试", action: onRetry)
+        }
+        Divider()
+        Button("从列表中移除", role: .destructive, action: onRemove)
+            .disabled(isCurrent)
+    }
+
+    private var dynamicRangeBadge: String? {
+        switch file.metadata?.video.colorTransfer {
+        case "smpte2084": "HDR10"
+        case "arib-std-b67": "HLG"
+        case .some: "SDR"
+        case .none: nil
         }
     }
 
     private var summaryLine: String {
-        guard let m = file.metadata else { return "分析中…" }
+        guard let m = file.metadata else {
+            if case .analyzing = file.state { return "正在读取媒体信息…" }
+            return file.url.deletingLastPathComponent().path
+        }
         let size = ByteCountFormatter.string(fromByteCount: m.fileSize, countStyle: .file)
-        let duration = Self.formatDuration(m.duration)
-        let resolution = "\(m.video.width)×\(m.video.height)"
-        let hdr = m.video.colorTransfer == "smpte2084" ? "HDR10" : "SDR"
-        return "\(resolution) \(hdr) · \(duration) · \(size)"
+        return "\(m.video.width)×\(m.video.height) · \(Self.formatDuration(m.duration)) · \(size)"
     }
 
+    // MARK: - Status
+
     @ViewBuilder
-    private var stateView: some View {
+    private var statusView: some View {
         switch file.state {
-        case .pending, .ready, .queued:
+        case .pending, .ready, .queued, .analyzing, .skipped:
             EmptyView()
-        case .analyzing:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("探测中…").font(.system(size: 12 * scale)).foregroundStyle(.secondary)
-            }
         case .running(let p):
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Label(p.stage.label, systemImage: p.stage.systemImage)
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 12 * scale)).fontWeight(.medium)
-                    Spacer()
-                    Text(String(format: "%.1f%%", p.fraction * 100))
-                        .font(.system(size: 12 * scale)).monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                Gauge(value: min(max(p.fraction, 0), 1)) { Text(p.stage.label) }
-                    .gaugeStyle(TranscodeBarStyle(height: 6 * scale))
-                HStack(spacing: 10) {
-                    if let fps = p.fps {
-                        Text("\(String(format: "%.1f", fps)) fps")
-                            .font(.system(size: 11 * scale)).monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    if let tc = p.timeCode {
-                        Text(tc)
-                            .font(.system(size: 11 * scale)).monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                    if let dur = file.metadata?.duration, dur > 0, p.timeCode != nil {
-                        Text("/ \(FileRowView.formatHMS(dur))")
-                            .font(.system(size: 11 * scale)).monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .completed:
-            Label("完成", systemImage: "checkmark.circle.fill")
-                .font(.system(size: 12 * scale)).foregroundStyle(.green)
+            progressView(p)
+        case .completed(let output):
+            Label(completedText(output), systemImage: "checkmark.circle.fill")
+                .font(.system(size: 12 * scale))
+                .foregroundStyle(.green)
+        case .failed(.cancelled):
+            Label("已停止，可点「重试」重新排队", systemImage: "stop.circle")
+                .font(.system(size: 12 * scale))
+                .foregroundStyle(.secondary)
         case .failed(let err):
             failureView(err)
-        case .skipped:
-            Label("已跳过", systemImage: "forward.fill")
-                .font(.system(size: 12 * scale)).foregroundStyle(.orange)
         }
     }
 
-    static func formatHMS(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
-    }
-
-    private func errorDescription(_ error: TranscodeError) -> String {
-        switch error {
-        case .probeFailed(let msg): "探测失败：\(msg.prefix(40))"
-        case .ffmpegFailed(let code, _, _): "FFmpeg 失败（\(code)）"
-        case .vtInitFailed: "VideoToolbox 初始化失败"
-        case .unsupportedSource(let msg): "不支持：\(msg)"
-        case .cancelled: "已取消"
-        case .unknown: "未知错误"
+    private func progressView(_ p: TranscodeProgress) -> some View {
+        VStack(alignment: .leading, spacing: 5 * scale) {
+            HStack(spacing: 8) {
+                Label(p.stage.label, systemImage: p.stage.systemImage)
+                    .font(.system(size: 12 * scale, weight: .medium))
+                Spacer()
+                Text(String(format: "%.1f%%", p.fraction * 100))
+                    .font(.system(size: 12 * scale))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Gauge(value: min(max(p.fraction, 0), 1)) { Text(p.stage.label) }
+                .gaugeStyle(TranscodeBarStyle(height: 6 * scale))
+            HStack(spacing: 10) {
+                if let fps = p.fps, fps > 0 {
+                    Text(String(format: "%.1f fps", fps))
+                }
+                if let tc = p.timeCode {
+                    Text(tc + (file.metadata.map { " / " + Self.formatHMS($0.duration) } ?? ""))
+                }
+            }
+            .font(.system(size: 11 * scale))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
         }
     }
 
-    @ViewBuilder
+    private func completedText(_ output: URL) -> String {
+        let bytes = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }
+        guard let bytes else { return "已完成" }
+        return "已完成 · " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
     private func failureView(_ err: TranscodeError) -> some View {
         VStack(alignment: .leading, spacing: 4 * scale) {
-            Label(errorDescription(err), systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12 * scale)).foregroundStyle(.red).lineLimit(1)
+            Label(Self.errorDescription(err), systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12 * scale))
+                .foregroundStyle(.red)
+                .lineLimit(2)
             if let detail = err.detailLine {
                 Text(detail)
                     .font(.system(size: 11 * scale, design: .monospaced))
@@ -156,23 +236,81 @@ struct FileRowView: View {
                     .textSelection(.enabled)
             }
             if let url = err.logURL {
-                HStack(spacing: 8) {
-                    Button("显示日志") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11 * scale))
-                    Button("用控制台打开") { NSWorkspace.shared.open(url) }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11 * scale))
-                }
+                Button("显示错误日志") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11 * scale))
             }
         }
     }
 
-    static func formatDuration(_ seconds: TimeInterval) -> String {
+    // MARK: - Output settings
+
+    private var settingsSection: some View {
+        DisclosureGroup(isExpanded: $showsSettings) {
+            VStack(alignment: .leading, spacing: 12 * scale) {
+                LabeledContent("分辨率上限") {
+                    Picker("分辨率上限", selection: $file.resolution) {
+                        ForEach(OutputResolution.allCases, id: \.self) { resolution in
+                            Text(resolution.label).tag(resolution)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                AudioTrackPicker(plans: $file.audioPlan)
+                SubtitleTrackPicker(plan: $file.subtitlePlan, tracks: file.metadata?.subtitleTracks ?? [])
+            }
+            .padding(.top, 8)
+            .disabled(settingsLocked)
+        } label: {
+            HStack(spacing: 6) {
+                Text("输出设置").fontWeight(.medium)
+                Text(settingsSummary).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .font(.system(size: 12 * scale))
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { showsSettings.toggle() } }
+        }
+    }
+
+    private var settingsSummary: String {
+        let audio = "音轨 \(file.audioPlan.filter(\.include).count)/\(file.audioPlan.count)"
+        let subtitles: String
+        switch file.subtitlePlan.externalSubtitle {
+        case .burnIn: subtitles = "烧录外挂字幕"
+        case .embedSoft: subtitles = "外挂软字幕"
+        case .none:
+            let count = SubtitlePlanner.includedTracks(from: file.metadata?.subtitleTracks ?? []).count
+            subtitles = file.subtitlePlan.includeEmbedded && count > 0 ? "内嵌字幕 \(count) 条" : "无字幕"
+        }
+        return [file.resolution.label, audio, subtitles].joined(separator: " · ")
+    }
+
+    // MARK: - Formatting
+
+    static func errorDescription(_ error: TranscodeError) -> String {
+        switch error {
+        case .probeFailed(let msg): "无法读取媒体信息：\(msg.prefix(60))"
+        case .ffmpegFailed(let code, _, _): "转码失败（FFmpeg 退出码 \(code)）"
+        case .vtInitFailed: "VideoToolbox 初始化失败"
+        case .unsupportedSource(let msg): "不支持：\(msg)"
+        case .cancelled: "已停止"
+        case .unknown: "未知错误"
+        }
+    }
+
+    static func formatHMS(_ seconds: TimeInterval) -> String {
         let total = Int(seconds)
+        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
+    }
+
+    static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
         let h = total / 3600
         let m = (total % 3600) / 60
-        return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+        if h > 0 { return "\(h) 小时 \(m) 分" }
+        if m > 0 { return "\(m) 分钟" }
+        return "\(total) 秒"
     }
 }
 

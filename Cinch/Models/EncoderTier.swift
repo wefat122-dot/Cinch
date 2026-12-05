@@ -8,15 +8,22 @@ enum EncoderTier: String, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .fast: "⚡ 快速"
-        case .precise: "💎 精准"
+        case .fast: "快速"
+        case .precise: "精准"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .fast: "bolt"
+        case .precise: "sparkles"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .fast: "VideoToolbox 硬件"
-        case .precise: "x265 2-pass"
+        case .fast: "硬件编码，速度快"
+        case .precise: "x265 两遍编码，画质更好，耗时较长"
         }
     }
 }

@@ -1,263 +1,192 @@
 import SwiftUI
 
 struct MainView: View {
-    @StateObject private var model = MainViewModel()
-    @State private var showAdvanced = false
+    @ObservedObject var model: MainViewModel
+    @State private var isDropTargeted = false
 
     var body: some View {
-        HSplitView {
-            mainColumn
-                .frame(minWidth: 440)
-
-            if showAdvanced {
-                AdvancedPanel(
-                    outputDirectory: $model.outputDirectory,
-                    outputNameTemplate: $model.outputNameTemplate,
-                    preAnalysisDepth: $model.preAnalysisDepth
-                )
-                .frame(minWidth: 280, idealWidth: 320)
+        VStack(spacing: 0) {
+            if model.files.isEmpty {
+                DropZoneView(isTargeted: isDropTargeted, onChoose: model.pickFiles)
+                    .padding(20)
+            } else {
+                fileList
             }
+            Divider()
+            BottomBar(model: model)
         }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showAdvanced.toggle()
-                } label: {
-                    Label("高级", systemImage: "slider.horizontal.3")
-                }
+        .frame(minWidth: 680, minHeight: 460)
+        .navigationTitle("Cinch")
+        .navigationSubtitle(model.statusText)
+        .toolbar { toolbarContent }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            DroppedFiles.load(from: providers) { model.addFiles($0) }
+            return true
+        }
+        .overlay {
+            if isDropTargeted && !model.files.isEmpty {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .padding(6)
+                    .allowsHitTesting(false)
             }
         }
     }
 
-    @ViewBuilder
-    private var mainColumn: some View {
-        VStack(spacing: 16) {
-            if model.files.isEmpty {
-                DropZoneView(onFilesPicked: model.addFiles)
-                    .padding()
-            } else {
-                fileList
-                controls
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                model.clearCompleted()
+            } label: {
+                Label("清除已完成", systemImage: "checkmark.circle.badge.xmark")
             }
+            .help("从列表中移除已完成的文件")
+            .disabled(model.completedCount == 0)
+
+            Button {
+                model.pickFiles()
+            } label: {
+                Label("添加视频", systemImage: "plus")
+            }
+            .help("添加视频（⌘O）")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var fileList: some View {
         GeometryReader { geometry in
-            let scale = min(1.6, max(1, max(geometry.size.width / 680, geometry.size.height / 520)))
+            let scale = min(1.6, max(1, max(geometry.size.width / 760, geometry.size.height / 560)))
             ScrollView {
-                LazyVStack(spacing: 8) {
-                    ForEach(model.files.indices, id: \.self) { i in
+                LazyVStack(spacing: 10) {
+                    ForEach($model.files) { $file in
                         FileRowView(
-                            file: $model.files[i],
-                            onRemove: { model.remove(id: model.files[i].id) },
-                            scale: scale, settingsDisabled: model.isRunning
+                            file: $file,
+                            isCurrent: model.isCurrent(file),
+                            estimate: estimate(for: file),
+                            scale: scale,
+                            onRemove: { model.remove(id: file.id) },
+                            onRetry: { model.retry(id: file.id) }
                         )
                     }
-                    Button {
-                        model.pickMoreFiles()
-                    } label: {
-                        Label("添加文件", systemImage: "plus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
                 }
                 .padding(16)
             }
-            .environment(\.font, .system(size: 13 * scale))
         }
     }
 
-    private var controls: some View {
-        VStack(spacing: 12) {
-            Divider()
-
-            HStack(spacing: 24) {
-                Text("编码")
-                    .foregroundStyle(.secondary)
-                TierSegment(selection: $model.tier)
-                    .frame(maxWidth: 260)
-                Spacer()
-            }
-
-            HStack(spacing: 12) {
-                Text("体积")
-                    .foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(model.targetSizeMB) },
-                        set: { model.targetSizeMB = Int($0) }
-                    ),
-                    in: 1000...10000,
-                    step: 100
-                )
-                Text(formattedTargetSize)
-                    .monospacedDigit()
-                    .frame(width: 72, alignment: .trailing)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    if model.isRunning { model.cancel() } else { model.start() }
-                } label: {
-                    Text(primaryButtonLabel)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.isRunning && !model.hasStartableFiles)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
-    }
-
-    private var formattedTargetSize: String {
-        let gb = Double(model.targetSizeMB) / 1024.0
-        return String(format: "%.1f GB", gb)
-    }
-
-    private var primaryButtonLabel: String {
-        if model.isRunning { return "取消转码" }
-        let ready = model.files.filter {
-            if case .ready = $0.state { return true }
-            return false
-        }.count
-        return "开始转码（\(ready) 个文件）"
+    private func estimate(for file: MediaFile) -> BitrateEstimate? {
+        guard let mbps = model.estimatedVideoMbps(for: file) else { return nil }
+        return BitrateEstimate(
+            mbps: mbps,
+            isLow: model.isBitrateLow(mbps, for: file),
+            exceedsSource: model.targetExceedsSource(file)
+        )
     }
 }
 
-@MainActor
-final class MainViewModel: ObservableObject {
-    @Published var files: [MediaFile] = []
-    @Published var tier: EncoderTier = .fast
-    @Published var targetSizeMB: Int = 5000
-    @Published var outputDirectory: String = ""
-    @Published var outputNameTemplate: String = "{name}.transcoded"
-    @Published var preAnalysisDepth: String = PreAnalysisDepth.medium.rawValue
-    @Published private(set) var isRunning = false
+struct BitrateEstimate: Equatable {
+    let mbps: Double
+    let isLow: Bool
+    let exceedsSource: Bool
+}
 
-    private var runTask: Task<Void, Never>?
-    private let notifier = SystemNotifier()
+/// Global settings for the next run on the left, the primary action on the right.
+private struct BottomBar: View {
+    @ObservedObject var model: MainViewModel
+    @AppStorage(AppSettings.outputDirectoryKey) private var outputDirectory = ""
 
-    var hasStartableFiles: Bool {
-        files.contains {
-            if case .ready = $0.state { return true }
-            return false
-        }
-    }
-
-    func addFiles(_ urls: [URL]) {
-        let newFiles = urls.map { url in
-            MediaFile(url: url, state: .analyzing)
-        }
-        files.append(contentsOf: newFiles)
-        for file in newFiles { Task { await self.probe(fileID: file.id) } }
-    }
-
-    private func probe(fileID: MediaFile.ID) async {
-        guard let url = files.first(where: { $0.id == fileID })?.url else { return }
-        let result = await ProbeService.probe(url: url)
-        guard let idx = files.firstIndex(where: { $0.id == fileID }) else { return }
-        switch result {
-        case .success(let metadata):
-            files[idx].metadata = metadata
-            files[idx].state = .ready
-            files[idx].audioPlan = AudioTrackPlanner.plan(metadata.audioTracks)
-            files[idx].subtitlePlan = SubtitlePlanner.plan(metadata.subtitleTracks)
-        case .failure(let err):
-            files[idx].state = .failed(err)
-        }
-    }
-
-    func pickMoreFiles() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
-        if panel.runModal() == .OK { addFiles(panel.urls) }
-    }
-
-    func remove(id: MediaFile.ID) {
-        files.removeAll { $0.id == id }
-    }
-
-    func start() {
-        guard runTask == nil, !files.isEmpty else { return }
-        isRunning = true
-        let selectedTier = tier
-        let sizeMB = targetSizeMB
-        runTask = Task { [weak self] in
-            guard let self else { return }
-            for i in self.files.indices {
-                if Task.isCancelled { break }
-                guard self.files[i].metadata != nil,
-                      case .ready = self.files[i].state else {
-                    continue
+    var body: some View {
+        HStack(alignment: .center, spacing: 24) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("编码").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                    HStack(spacing: 10) {
+                        Picker("编码", selection: $model.tier) {
+                            ForEach(EncoderTier.allCases) { tier in
+                                Text(tier.displayName).tag(tier)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                        Text(model.tier.subtitle)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                await self.runOne(at: i, tier: selectedTier, targetSizeMB: sizeMB)
-            }
-            await MainActor.run {
-                self.isRunning = false
-                self.runTask = nil
-            }
-        }
-    }
-
-    func cancel() {
-        runTask?.cancel()
-        runTask = nil
-        isRunning = false
-    }
-
-    private func runOne(at index: Int, tier: EncoderTier, targetSizeMB: Int) async {
-        let file = files[index]
-        let outputURL = Self.outputURL(for: file)
-        let job = TranscodeJob(
-            input: file, outputURL: outputURL,
-            tier: tier, targetSizeMB: targetSizeMB,
-            audioPlan: file.audioPlan,
-            subtitlePlan: file.subtitlePlan
-        )
-        let encoder: any Encoder = tier == .precise
-            ? SoftwareEncoder()
-            : VideoToolboxFFmpegEncoder()
-        let session = TranscodeSession(encoder: encoder)
-
-        let jobID = file.id
-        files[index].state = .running(.ready)
-
-        do {
-            let output = try await session.run(job: job) { [weak self] progress in
-                Task { @MainActor in
-                    guard let self,
-                          let i = self.files.firstIndex(where: { $0.id == jobID }) else { return }
-                    self.files[i].state = .running(progress)
+                GridRow {
+                    Text("目标体积").foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Slider(value: $model.targetSizeGB, in: MainViewModel.sizeRange, step: 0.5)
+                            .frame(minWidth: 180, maxWidth: 320)
+                        Text(String(format: "%.1f GB", model.targetSizeGB))
+                            .monospacedDigit()
+                            .frame(width: 60, alignment: .trailing)
+                    }
+                }
+                GridRow {
+                    Text("保存到").foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(outputDirectory.isEmpty ? "源文件所在文件夹" : (outputDirectory as NSString).abbreviatingWithTildeInPath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        SettingsLink { Text("更改…") }
+                            .buttonStyle(.link)
+                    }
                 }
             }
-            if let i = files.firstIndex(where: { $0.id == jobID }) {
-                files[i].state = .completed(output: output)
-                notifier.didComplete(job: job)
+            .disabled(model.isRunning)
+
+            Spacer(minLength: 0)
+
+            primaryButton
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private var primaryButton: some View {
+        switch model.phase {
+        case .idle:
+            Button {
+                model.start()
+            } label: {
+                Label(startTitle, systemImage: "play.fill")
+                    .frame(minWidth: 120)
             }
-        } catch {
-            let err = error as? TranscodeError ?? .unknown
-            if let i = files.firstIndex(where: { $0.id == jobID }) {
-                files[i].state = .failed(err)
-                notifier.didFail(job: job, error: err)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!model.canStart)
+            .help("开始转码（⌘R）")
+        case .running:
+            Button(role: .destructive) {
+                model.stop()
+            } label: {
+                Label("停止", systemImage: "stop.fill")
+                    .frame(minWidth: 120)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .help("停止当前文件并清空排队（⌘.）")
+        case .stopping:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在停止…").foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 140)
         }
     }
 
-    private static func outputURL(for file: MediaFile) -> URL {
-        file.url
-            .deletingPathExtension()
-            .appendingPathExtension("transcoded.mp4")
+    private var startTitle: String {
+        let count = model.startableCount
+        return count > 1 ? "开始转码（\(count) 个）" : "开始转码"
     }
 }
 
 #Preview("Empty") {
-    MainView()
-        .frame(width: 720, height: 480)
+    MainView(model: MainViewModel())
+        .frame(width: 760, height: 520)
 }
