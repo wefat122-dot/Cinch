@@ -52,10 +52,42 @@ final class BurnInSubtitleStyleTests: XCTestCase {
         XCTAssertTrue(style.contains("Outline=1.08"))
     }
 
+    private func assFile(_ scriptInfo: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cinch-tests-\(UUID().uuidString).ass")
+        try "[Script Info]\nScriptType: v4.00+\n\(scriptInfo)\n\n[V4+ Styles]\n".write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    func testASSScriptHeightFollowsLibassRules() throws {
+        let cases: [(String, Double)] = [
+            ("PlayResX: 1920\nPlayResY: 1080", 1080),
+            ("playresy:720", 720),
+            ("PlayResX: 1280", 1024),
+            ("PlayResX: 1920", 1440),
+            ("", 288),
+        ]
+        for (info, expected) in cases {
+            let url = try assFile(info)
+            defer { try? FileManager.default.removeItem(at: url) }
+            XCTAssertEqual(BurnInSubtitleStyle.scriptHeight(ofASS: url), expected, info)
+        }
+    }
+
+    func testASSDefaultStyleSizesAgainstItsOwnCanvas() {
+        // 108 px on a 2160-line frame = 54 units on a 1080-unit canvas.
+        XCTAssertEqual(BurnInSubtitleStyle.fontSize(width: 3840, height: 2160, scriptHeight: 1080), 54, accuracy: 0.01)
+        let style = BurnInSubtitleStyle.forceStyle(for: video(3840, 2160), scriptHeight: 1080)
+        XCTAssertTrue(style.contains("FontSize=54.00"))
+        XCTAssertTrue(style.contains("ScaledBorderAndShadow=yes"))
+        XCTAssertFalse(style.contains("ScaleX"))
+    }
+
     func testASSFilesKeepTheirOwnStyles() {
         XCTAssertTrue(BurnInSubtitleStyle.appliesTo(URL(fileURLWithPath: "/a/b.srt")))
         XCTAssertTrue(BurnInSubtitleStyle.appliesTo(URL(fileURLWithPath: "/a/b.vtt")))
         XCTAssertFalse(BurnInSubtitleStyle.appliesTo(URL(fileURLWithPath: "/a/b.ASS")))
         XCTAssertFalse(BurnInSubtitleStyle.appliesTo(URL(fileURLWithPath: "/a/b.ssa")))
+        XCTAssertTrue(BurnInSubtitleStyle.appliesTo(URL(fileURLWithPath: "/a/b.ass"), assUsesDefaultStyle: true))
     }
 }

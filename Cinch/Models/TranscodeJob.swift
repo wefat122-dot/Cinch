@@ -97,6 +97,9 @@ struct SubtitlePlan: Hashable, Sendable {
     var includeEmbedded: Bool
     var defaultLanguage: String?
     var externalSubtitle: ExternalSubtitle
+    /// Burn an .ass/.ssa file with Cinch's default style instead of its own.
+    /// Text formats (.srt …) always use the default style.
+    var assUsesDefaultStyle: Bool = false
 
     static let defaultPlan = SubtitlePlan(
         includeEmbedded: true,

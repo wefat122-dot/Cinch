@@ -72,7 +72,16 @@ struct SubtitleTrackPicker: View {
             case .embedSoft(let url):
                 externalLabel(url: url, mode: "软字幕")
             case .burnIn(let url):
-                externalLabel(url: url, mode: "烧录")
+                VStack(alignment: .leading, spacing: 4) {
+                    externalLabel(url: url, mode: "烧录")
+                    if BurnInSubtitleStyle.isASS(url) {
+                        Toggle(isOn: $plan.assUsesDefaultStyle) {
+                            Text("改用默认样式（黑体、白字黑边、自动字号）")
+                        }
+                        .toggleStyle(.checkbox)
+                        .help("关闭时保留字幕文件自带的字体、颜色和大小；位置和特效始终保留")
+                    }
+                }
             }
         }
         .font(.caption)
@@ -85,7 +94,10 @@ struct SubtitleTrackPicker: View {
             Text("外挂（\(mode)）：\(url.lastPathComponent)")
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Button("移除") { plan.externalSubtitle = .none }
+            Button("移除") {
+                plan.externalSubtitle = .none
+                plan.assUsesDefaultStyle = false
+            }
                 .buttonStyle(.link)
         }
     }
@@ -96,7 +108,8 @@ struct SubtitleTrackPicker: View {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [
             UTType(filenameExtension: "srt") ?? .plainText,
-            UTType(filenameExtension: "ass") ?? .plainText
+            UTType(filenameExtension: "ass") ?? .plainText,
+            UTType(filenameExtension: "ssa") ?? .plainText
         ]
         panel.prompt = burnIn ? "烧录" : "添加"
         guard panel.runModal() == .OK, let url = panel.url else { return }

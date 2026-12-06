@@ -70,7 +70,8 @@ final class VideoFilterBuilderTests: XCTestCase {
         var plan = SubtitlePlan.defaultPlan
         plan.externalSubtitle = .burnIn(url: subtitle)
         let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
-        XCTAssertTrue(chain.filter.contains(":force_style='FontName=Heiti SC,"))
+        XCTAssertTrue(chain.filter.contains(":force_style='ScaledBorderAndShadow=yes,"))
+        XCTAssertTrue(chain.filter.contains(",FontName=Heiti SC,"))
         for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
     }
 
@@ -81,6 +82,19 @@ final class VideoFilterBuilderTests: XCTestCase {
         plan.externalSubtitle = .burnIn(url: subtitle)
         let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
         XCTAssertFalse(chain.filter.contains("force_style"))
+        for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
+    }
+
+    func testBurnInASSCanOptIntoDefaultStyle() throws {
+        let subtitle = try makeSubtitleFile("a.ass")
+        defer { try? FileManager.default.removeItem(at: subtitle.deletingLastPathComponent()) }
+        try "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n".write(to: subtitle, atomically: true, encoding: .utf8)
+        var plan = SubtitlePlan.defaultPlan
+        plan.externalSubtitle = .burnIn(url: subtitle)
+        plan.assUsesDefaultStyle = true
+        let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
+        XCTAssertTrue(chain.filter.contains("FontName=Heiti SC"))
+        XCTAssertTrue(chain.filter.contains("FontSize=54.00"))
         for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
     }
 

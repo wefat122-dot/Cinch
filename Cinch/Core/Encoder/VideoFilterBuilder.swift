@@ -29,8 +29,12 @@ enum VideoFilterBuilder {
             let safe = (try? Self.makeASCIIPath(for: url)) ?? url
             if safe != url { temps.append(safe) }
             var filter = "subtitles=filename=\(escape(safe.path))"
-            if BurnInSubtitleStyle.appliesTo(url) {
-                filter += ":force_style=\(escape(BurnInSubtitleStyle.forceStyle(for: video)))"
+            if BurnInSubtitleStyle.appliesTo(url, assUsesDefaultStyle: subtitlePlan.assUsesDefaultStyle) {
+                let height = BurnInSubtitleStyle.isASS(url)
+                    ? BurnInSubtitleStyle.scriptHeight(ofASS: url)
+                    : BurnInSubtitleStyle.scriptHeight
+                let style = BurnInSubtitleStyle.forceStyle(for: video, scriptHeight: height)
+                filter += ":force_style=\(escape(style))"
             }
             parts.append(filter)
         }
