@@ -5,33 +5,33 @@ struct AudioTrackPicker: View {
 
     @State private var showsTracks = false
 
+    /// Just the control; the settings grid supplies the "音轨" label.
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("音轨")
-                .font(.caption).fontWeight(.semibold)
-                .foregroundStyle(.secondary)
-
-            if plans.isEmpty {
-                Text("无音轨").font(.caption).foregroundStyle(.tertiary)
-            } else {
-                Button {
-                    showsTracks.toggle()
-                } label: {
-                    Label("已选 \(plans.filter(\.include).count) / \(plans.count) 条音轨",
-                          systemImage: "chevron.down")
+        if plans.isEmpty {
+            Text("无音轨").foregroundStyle(.tertiary)
+        } else {
+            Button {
+                showsTracks.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("已选 \(plans.filter(\.include).count) / \(plans.count) 条音轨")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .popover(isPresented: $showsTracks, arrowEdge: .bottom) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(plans.indices, id: \.self) { i in
-                                row(for: i)
-                            }
+            }
+            .fixedSize()
+            .popover(isPresented: $showsTracks, arrowEdge: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(plans.indices, id: \.self) { i in
+                            row(for: i)
                         }
-                        .padding()
                     }
-                    .frame(width: 390)
-                    .frame(height: min(300, CGFloat(plans.count) * 34 + 32))
+                    .padding()
                 }
+                .frame(width: 400)
+                .frame(height: min(320, CGFloat(plans.count) * 36 + 32))
             }
         }
     }
@@ -50,7 +50,7 @@ struct AudioTrackPicker: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(label(for: plan.source))
-                        .font(.caption)
+                        .font(.system(size: 12))
                     if plan.source.isCommentary {
                         Text("评论")
                             .font(.caption2)

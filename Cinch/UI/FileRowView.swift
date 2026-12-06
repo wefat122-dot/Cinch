@@ -9,6 +9,9 @@ struct FileRowView: View {
     let onRemove: () -> Void
     let onRetry: () -> Void
 
+    /// Previews and snapshots open the settings without a click.
+    var startsExpanded = false
+
     @State private var showsSettings = false
 
     /// Settings are editable until this file starts; queued files stay editable during a run.
@@ -37,6 +40,7 @@ struct FileRowView: View {
             }
         }
         .contextMenu { contextMenuItems }
+        .onAppear { if startsExpanded { showsSettings = true } }
     }
 
     // MARK: - Header
@@ -245,32 +249,70 @@ struct FileRowView: View {
 
     // MARK: - Output settings
 
+    /// Same layout as the bottom bar: right-aligned labels in one column, controls
+    /// in the next, at the standard 13 pt the controls themselves use (AppKit popups
+    /// and buttons don't grow with `scale`, so neither does the text around them).
+    /// The chevron sits under the file icon and the labels line up with the file name.
     private var settingsSection: some View {
-        DisclosureGroup(isExpanded: $showsSettings) {
-            VStack(alignment: .leading, spacing: 12 * scale) {
-                LabeledContent("分辨率上限") {
-                    Picker("分辨率上限", selection: $file.resolution) {
-                        ForEach(OutputResolution.allCases, id: \.self) { resolution in
-                            Text(resolution.label).tag(resolution)
-                        }
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { showsSettings.toggle() }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showsSettings ? 90 : 0))
+                        .frame(width: 28 * scale)
+                    HStack(spacing: 6) {
+                        Text("输出设置").fontWeight(.medium)
+                        Text(settingsSummary).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .labelsHidden()
-                    .fixedSize()
+                    Spacer(minLength: 0)
                 }
-                AudioTrackPicker(plans: $file.audioPlan)
-                SubtitleTrackPicker(plan: $file.subtitlePlan, tracks: file.metadata?.subtitleTracks ?? [])
+                .contentShape(Rectangle())
             }
-            .padding(.top, 8)
-            .disabled(settingsLocked)
-        } label: {
-            HStack(spacing: 6) {
-                Text("输出设置").fontWeight(.medium)
-                Text(settingsSummary).foregroundStyle(.secondary).lineLimit(1)
+            .buttonStyle(.plain)
+
+            if showsSettings {
+                settingsGrid
+                    .padding(.leading, 28 * scale + 12)
+                    .disabled(settingsLocked)
             }
-            .font(.system(size: 12 * scale))
-            .contentShape(Rectangle())
-            .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { showsSettings.toggle() } }
         }
+        .font(.body)
+    }
+
+    private var settingsGrid: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 10) {
+            GridRow {
+                settingsLabel("分辨率")
+                Picker("分辨率", selection: $file.resolution) {
+                    ForEach(OutputResolution.allCases, id: \.self) { resolution in
+                        Text(resolution.label).tag(resolution)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            GridRow {
+                settingsLabel("音轨")
+                AudioTrackPicker(plans: $file.audioPlan)
+            }
+            GridRow {
+                settingsLabel("字幕")
+                SubtitleTrackPicker(
+                    plan: $file.subtitlePlan,
+                    tracks: file.metadata?.subtitleTracks ?? []
+                )
+            }
+        }
+    }
+
+    private func settingsLabel(_ text: String) -> some View {
+        Text(text)
+            .foregroundStyle(.secondary)
+            .gridColumnAlignment(.trailing)
     }
 
     private var settingsSummary: String {
