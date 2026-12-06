@@ -139,7 +139,7 @@ enum X265Options {
             "-x265-params", x265Params,
             "-an", "-sn"
         ]
-        if let frameRate { args.append(contentsOf: ["-r", String(frameRate)]) }
+        if let frameRate { args.append(contentsOf: ["-fps_mode", "cfr", "-r", String(frameRate)]) }
         if let scaleFilter { args.append(contentsOf: ["-vf", scaleFilter]) }
         if pass == 1 {
             args.append(contentsOf: ["-f", "null", "/dev/null"])

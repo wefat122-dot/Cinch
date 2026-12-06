@@ -72,7 +72,7 @@ struct AudioTrackPicker: View {
                 get: { ActionKey.from(plans[i].action) },
                 set: { plans[i].action = $0.toAction(previous: plans[i].action) }
             )) {
-                ForEach(ActionKey.allCases, id: \.self) { key in
+                ForEach(ActionKey.allCases.filter { $0.isAvailable(for: plan.source) }, id: \.self) { key in
                     Text(key.displayName).tag(key)
                 }
             }
@@ -117,11 +117,21 @@ struct AudioTrackPicker: View {
             }
         }
 
+        /// DTS / TrueHD can't be kept as-is in an MP4 that Apple devices play, and a
+        /// 5.1 "upmix" of a stereo track makes no sense.
+        func isAvailable(for track: AudioTrack) -> Bool {
+            switch self {
+            case .passthrough: AudioTrackPlanner.canPassthrough(track)
+            case .surround51: AudioTrackPlanner.canMake51(track)
+            case .stereo, .aac: true
+            }
+        }
+
         var displayName: String {
             switch self {
             case .passthrough: "原样保留"
             case .stereo: "Dolby 立体声"
-            case .surround51: "5.1 环绕"
+            case .surround51: "Dolby 5.1"
             case .aac: "AAC 256k"
             }
         }

@@ -37,6 +37,15 @@ enum Probe {
         )
     }
 
+    /// `format.start_time` of a file (the earliest stream start), 0 when unknown.
+    static func formatStartTime(url: URL, ffprobeURL: URL? = nil) async throws -> TimeInterval {
+        let args = ["-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", url.path]
+        let data = try await FFprobeProcess.run(arguments: args, ffprobeURL: ffprobeURL)
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(text), value.isFinite else { return 0 }
+        return max(0, value)
+    }
+
     static func parseFirstFrameHDR10(_ data: Data) -> HDR10Metadata? {
         struct Output: Decodable {
             struct Frame: Decodable { let side_data_list: [FFprobeSideData]? }
@@ -87,7 +96,7 @@ enum Probe {
             codec: videoRaw.codec_name ?? "",
             width: videoRaw.width ?? 0,
             height: videoRaw.height ?? 0,
-            frameRate: Self.parseFrameRate(videoRaw.r_frame_rate),
+            frameRate: Self.encodeFrameRate(real: videoRaw.r_frame_rate, average: videoRaw.avg_frame_rate),
             bitDepth: Int(videoRaw.bits_per_raw_sample ?? "") ?? Self.bitDepth(from: videoRaw.pix_fmt),
             pixelFormat: videoRaw.pix_fmt ?? "",
             colorPrimaries: videoRaw.color_primaries,
@@ -108,12 +117,13 @@ enum Probe {
                     channels: s.channels ?? 0,
                     channelLayout: s.channel_layout ?? "",
                     sampleRate: Int(s.sample_rate ?? "") ?? 0,
-                    bitrate: Int(s.bit_rate ?? ""),
+                    bitrate: Self.streamBitrate(s),
                     language: s.tags?["language"] ?? s.tags?["LANGUAGE"],
                     title: title,
                     isDefault: s.disposition?.default == 1,
                     isCommentary: Self.detectCommentary(title: title),
-                    isAtmos: Self.detectAtmos(codec: s.codec_name, title: title, profile: s.profile)
+                    isAtmos: Self.detectAtmos(codec: s.codec_name, title: title, profile: s.profile),
+                    profile: s.profile
                 )
             }
 
@@ -165,6 +175,28 @@ enum Probe {
             return n / d
         }
         return Double(f) ?? 0
+    }
+
+    /// The constant rate the encoders resample to and the muxer stamps on the raw
+    /// stream. `r_frame_rate` is the stream's base rate and is exact for CFR sources;
+    /// for VFR sources it's often a multiple (e.g. 120 for a ~30 fps phone clip), so
+    /// fall back to the average rate when the two disagree.
+    static func encodeFrameRate(real: String?, average: String?) -> Double {
+        let r = parseFrameRate(real)
+        let avg = parseFrameRate(average)
+        guard avg > 0, avg.isFinite else { return r }
+        guard r > 0, r.isFinite else { return avg }
+        return abs(r - avg) / avg > 0.01 ? avg : r
+    }
+
+    /// ffprobe leaves `bit_rate` empty for most Matroska audio; mkvmerge writes the
+    /// real figure into the `BPS` statistics tag.
+    private static func streamBitrate(_ s: FFprobeStream) -> Int? {
+        if let value = Int(s.bit_rate ?? ""), value > 0 { return value }
+        for key in ["BPS", "BPS-eng", "bps"] {
+            if let value = Int(s.tags?[key] ?? ""), value > 0 { return value }
+        }
+        return nil
     }
 
     static func bitDepth(from pixFmt: String?) -> Int {
@@ -242,6 +274,7 @@ private struct FFprobeStream: Decodable {
     let width: Int?
     let height: Int?
     let r_frame_rate: String?
+    let avg_frame_rate: String?
     let bits_per_raw_sample: String?
     let pix_fmt: String?
     let color_primaries: String?

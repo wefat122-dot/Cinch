@@ -150,9 +150,8 @@ private struct DelayEncoder: Encoder {
 private struct TouchMuxer: MuxerInvoking {
     func mux(
         rawVideo: URL, frameRate: Double, duration: TimeInterval,
-        sourceURL: URL, outputURL: URL,
-        audioPlan: [AudioTrackPlan], subtitlePlan: SubtitlePlan,
-        subtitleTracks: [SubtitleTrack],
+        tracks: PreparedTracks?, outputURL: URL,
+        subtitlePlan: SubtitlePlan, subtitleTracks: [SubtitleTrack],
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws {
         FileManager.default.createFile(atPath: outputURL.path, contents: Data())

@@ -1,39 +1,84 @@
 import Foundation
 
 /// Runs one TranscodeJob end-to-end:
-/// probe → pre-analyze → budget → encode → mux → delete scratch files.
+/// tracks → pre-analyze → budget → encode → mux → size check → delete scratch files.
 ///
 /// Dependencies are injected so the queue can be unit-tested with a mock encoder.
 protocol MuxerInvoking: Sendable {
+    /// Converts audio + subtitles into an MP4 of their own before the video is
+    /// encoded. `nil` when there's nothing besides video.
+    func prepareTracks(
+        sourceURL: URL,
+        outputURL: URL,
+        duration: TimeInterval,
+        audioPlan: [AudioTrackPlan],
+        subtitlePlan: SubtitlePlan,
+        subtitleTracks: [SubtitleTrack],
+        onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
+    ) async throws -> PreparedTracks?
+
     func mux(
         rawVideo: URL,
         frameRate: Double,
         duration: TimeInterval,
-        sourceURL: URL,
+        tracks: PreparedTracks?,
         outputURL: URL,
-        audioPlan: [AudioTrackPlan],
         subtitlePlan: SubtitlePlan,
         subtitleTracks: [SubtitleTrack],
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws
 }
 
-struct FFmpegMuxer: MuxerInvoking {
-    func mux(
-        rawVideo: URL,
-        frameRate: Double,
-        duration: TimeInterval,
+extension MuxerInvoking {
+    func prepareTracks(
         sourceURL: URL,
         outputURL: URL,
+        duration: TimeInterval,
         audioPlan: [AudioTrackPlan],
         subtitlePlan: SubtitlePlan,
         subtitleTracks: [SubtitleTrack],
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
-    ) async throws {
-        let args = MP4Muxer.buildArguments(
-            videoURL: rawVideo, frameRate: frameRate,
+    ) async throws -> PreparedTracks? { nil }
+}
+
+struct FFmpegMuxer: MuxerInvoking {
+    func prepareTracks(
+        sourceURL: URL,
+        outputURL: URL,
+        duration: TimeInterval,
+        audioPlan: [AudioTrackPlan],
+        subtitlePlan: SubtitlePlan,
+        subtitleTracks: [SubtitleTrack],
+        onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
+    ) async throws -> PreparedTracks? {
+        guard let args = MP4Muxer.buildTrackArguments(
             sourceURL: sourceURL, outputURL: outputURL,
             audioPlan: audioPlan, subtitlePlan: subtitlePlan,
+            subtitleTracks: subtitleTracks
+        ) else { return nil }
+
+        let parser = FFmpegProgressParser(totalDuration: duration)
+        try await FFmpegProcess.run(arguments: args, onStderrChunk: { chunk in
+            parser.append(chunk)
+            onProgress(parser.fractionComplete, nil, parser.timeCode)
+        })
+        let offset = try await Probe.formatStartTime(url: outputURL)
+        return PreparedTracks(url: outputURL, startOffset: offset, bytes: TranscodeSession.fileSize(outputURL))
+    }
+
+    func mux(
+        rawVideo: URL,
+        frameRate: Double,
+        duration: TimeInterval,
+        tracks: PreparedTracks?,
+        outputURL: URL,
+        subtitlePlan: SubtitlePlan,
+        subtitleTracks: [SubtitleTrack],
+        onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
+    ) async throws {
+        let args = MP4Muxer.buildFinalArguments(
+            videoURL: rawVideo, frameRate: frameRate, tracks: tracks,
+            outputURL: outputURL, subtitlePlan: subtitlePlan,
             subtitleTracks: subtitleTracks
         )
         let parser = FFmpegProgressParser(totalDuration: duration)
@@ -70,16 +115,22 @@ struct TranscodeSession: Sendable {
     let muxer: any MuxerInvoking
     let scanner: any ComplexityScanning
     let totalPasses: Int
+    let tempDirectory: URL
+
+    /// Output may exceed the target by this much before the video is re-encoded.
+    static let sizeTolerance = 1.005
 
     init(
         encoder: any Encoder,
         muxer: any MuxerInvoking = FFmpegMuxer(),
-        scanner: any ComplexityScanning = FFmpegComplexityScanner()
+        scanner: any ComplexityScanning = FFmpegComplexityScanner(),
+        tempDirectory: URL = FileManager.default.temporaryDirectory
     ) {
         self.encoder = encoder
         self.muxer = muxer
         self.scanner = scanner
         self.totalPasses = type(of: encoder).totalPasses
+        self.tempDirectory = tempDirectory
     }
 
     func run(
@@ -89,15 +140,22 @@ struct TranscodeSession: Sendable {
         guard let metadata = job.input.metadata else {
             throw TranscodeError.probeFailed("metadata missing – probe before enqueueing")
         }
+        guard metadata.duration.isFinite, metadata.duration > 0 else {
+            throw TranscodeError.probeFailed("无法读取视频时长")
+        }
+        guard job.targetSizeMB > 0 else {
+            throw TranscodeError.unsupportedSource("目标体积无效")
+        }
 
         // Mux into a sibling `.part` file and rename on success, so a cancelled or
         // failed run never leaves a truncated MP4 under the final name.
         let partialOutput = job.outputURL.appendingPathExtension("part")
-        var rawVideo: URL?
+        var scratch = Scratch()
         do {
+            let prepared = try Self.normalizedSubtitles(job, scratch: &scratch)
             try await runStages(
-                job: job, metadata: metadata, partialOutput: partialOutput,
-                rawVideo: &rawVideo, onProgress: onProgress
+                job: prepared, metadata: metadata, partialOutput: partialOutput,
+                scratch: &scratch, onProgress: onProgress
             )
             try Task.checkCancellation()
             let fm = FileManager.default
@@ -106,22 +164,74 @@ struct TranscodeSession: Sendable {
             }
             try fm.moveItem(at: partialOutput, to: job.outputURL)
         } catch {
-            if let rawVideo { try? FileManager.default.removeItem(at: rawVideo) }
+            scratch.removeAll()
             try? FileManager.default.removeItem(at: partialOutput)
             if error is CancellationError { throw TranscodeError.cancelled }
             throw error
         }
-        if let rawVideo { try? FileManager.default.removeItem(at: rawVideo) }
+        scratch.removeAll()
         return job.outputURL
+    }
+
+    /// Temp files owned by one run; all deleted when it ends, however it ends.
+    private struct Scratch {
+        var urls: [URL] = []
+        mutating func add(_ url: URL) { urls.append(url) }
+        mutating func remove(_ url: URL) {
+            try? FileManager.default.removeItem(at: url)
+            urls.removeAll { $0 == url }
+        }
+        mutating func removeAll() {
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+            urls.removeAll()
+        }
+    }
+
+    /// Re-encodes a GBK / Big5 / UTF-16 external subtitle as UTF-8 before ffmpeg sees it.
+    private static func normalizedSubtitles(_ job: TranscodeJob, scratch: inout Scratch) throws -> TranscodeJob {
+        var job = job
+        let external = job.subtitlePlan.externalSubtitle
+        let source: URL
+        switch external {
+        case .none: return job
+        case .embedSoft(let url), .burnIn(let url): source = url
+        }
+        let copy: URL?
+        do { copy = try SubtitleTextNormalizer.utf8Copy(of: source) }
+        catch { throw TranscodeError.unsupportedSource("外挂字幕无法读取或编码无法识别") }
+        guard let copy else { return job }
+        scratch.add(copy)
+        if case .burnIn = external {
+            job.subtitlePlan.externalSubtitle = .burnIn(url: copy)
+        } else {
+            job.subtitlePlan.externalSubtitle = .embedSoft(url: copy)
+        }
+        return job
     }
 
     private func runStages(
         job: TranscodeJob,
         metadata: MediaMetadata,
         partialOutput: URL,
-        rawVideo: inout URL?,
+        scratch: inout Scratch,
         onProgress: @Sendable @escaping (TranscodeProgress) -> Void
     ) async throws {
+        let subtitleTracks = metadata.subtitleTracks
+
+        // 1. Audio + subtitles first: exact size for the budget, and fail fast.
+        onProgress(.init(stage: .preparingTracks, fraction: 0, fps: nil, timeCode: nil))
+        let tracksURL = tempDirectory.appendingPathComponent("cinch-\(job.id.uuidString).tracks.mp4")
+        scratch.add(tracksURL)
+        let tracks = try await muxer.prepareTracks(
+            sourceURL: job.input.url, outputURL: tracksURL, duration: metadata.duration,
+            audioPlan: job.audioPlan, subtitlePlan: job.subtitlePlan,
+            subtitleTracks: subtitleTracks
+        ) { fraction, fps, time in
+            onProgress(.init(stage: .preparingTracks, fraction: fraction, fps: fps, timeCode: time))
+        }
+
+        // 2. Complexity scan.
+        try Task.checkCancellation()
         onProgress(.init(stage: .analyzing, fraction: 0, fps: nil, timeCode: nil))
         let complexity = try await scanner.scan(
             url: job.input.url, duration: metadata.duration
@@ -130,42 +240,88 @@ struct TranscodeSession: Sendable {
         }
 
         try Task.checkCancellation()
-        let subtitleTracks = metadata.subtitleTracks
         let textCount = SubtitlePlanner.includedTracks(from: subtitleTracks).count
-
-        let budget = BitrateBudget.compute(
+        var budget = BitrateBudget.compute(
             duration: metadata.duration,
             targetSizeMB: job.targetSizeMB,
             complexityCurve: complexity,
             audioPlan: job.audioPlan,
             subtitlePlan: job.subtitlePlan,
-            textSubtitleCount: textCount
+            textSubtitleCount: textCount,
+            measuredTrackBytes: tracks?.bytes
         )
+        let targetBytes = Int64(job.targetSizeMB) * 1024 * 1024
 
+        // 3. Encode + mux, then check the real size. One corrective re-encode if the
+        //    encoder's rate control overshot.
+        for attempt in 1...2 {
+            let encoded = try await encode(job: job, curve: budget, attempt: attempt, onProgress: onProgress)
+            scratch.add(encoded)
+
+            try Task.checkCancellation()
+            onProgress(.init(stage: .muxing, fraction: 0, fps: nil, timeCode: nil))
+            try await muxer.mux(
+                rawVideo: encoded,
+                frameRate: metadata.video.frameRate,
+                duration: metadata.duration,
+                tracks: tracks,
+                outputURL: partialOutput,
+                subtitlePlan: job.subtitlePlan,
+                subtitleTracks: subtitleTracks
+            ) { fraction, fps, time in
+                onProgress(.init(stage: .muxing, fraction: fraction, fps: fps, timeCode: time))
+            }
+
+            let outputBytes = Self.fileSize(partialOutput)
+            let videoBytes = Self.fileSize(encoded)
+            scratch.remove(encoded)
+            guard attempt == 1,
+                  let corrected = Self.correctedCurve(
+                    budget, outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes
+                  )
+            else { return }
+            budget = corrected
+            try? FileManager.default.removeItem(at: partialOutput)
+        }
+    }
+
+    private func encode(
+        job: TranscodeJob,
+        curve: BitrateCurve,
+        attempt: Int,
+        onProgress: @Sendable @escaping (TranscodeProgress) -> Void
+    ) async throws -> URL {
+        try Task.checkCancellation()
         let totalPasses = self.totalPasses
-        let encoded = try await encoder.encode(job: job, curve: budget) { ep in
+        let isRetry = attempt > 1
+        return try await encoder.encode(job: job, curve: curve) { ep in
             onProgress(.init(
-                stage: .encoding(pass: ep.pass, totalPasses: totalPasses),
+                stage: .encoding(pass: ep.pass, totalPasses: totalPasses, isRetry: isRetry),
                 fraction: ep.fraction,
                 fps: ep.fps,
                 timeCode: ep.timeCode
             ))
         }
-        rawVideo = encoded
+    }
 
-        try Task.checkCancellation()
-        onProgress(.init(stage: .muxing, fraction: 0, fps: nil, timeCode: nil))
-        try await muxer.mux(
-            rawVideo: encoded,
-            frameRate: metadata.video.frameRate,
-            duration: metadata.duration,
-            sourceURL: job.input.url,
-            outputURL: partialOutput,
-            audioPlan: job.audioPlan,
-            subtitlePlan: job.subtitlePlan,
-            subtitleTracks: subtitleTracks
-        ) { fraction, fps, time in
-            onProgress(.init(stage: .muxing, fraction: fraction, fps: fps, timeCode: time))
-        }
+    /// `nil` when the output is within tolerance (or there's no room to fix it).
+    /// Otherwise the curve scaled so the video fits what the other tracks leave free.
+    static func correctedCurve(
+        _ curve: BitrateCurve, outputBytes: Int64, videoBytes: Int64, targetBytes: Int64
+    ) -> BitrateCurve? {
+        guard outputBytes > 0, videoBytes > 0,
+              Double(outputBytes) > Double(targetBytes) * sizeTolerance else { return nil }
+        let otherBytes = outputBytes - videoBytes
+        // Aim 1.5 % under the target: rate control lands within ~1 % either way.
+        let allowedVideo = Double(targetBytes) * 0.985 - Double(otherBytes)
+        guard allowedVideo > 0 else { return nil }
+        let factor = allowedVideo / Double(videoBytes)
+        guard factor < 1 else { return nil }
+        return curve.scaled(by: factor)
+    }
+
+    static func fileSize(_ url: URL) -> Int64 {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     }
 }

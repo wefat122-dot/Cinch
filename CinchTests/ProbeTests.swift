@@ -108,4 +108,24 @@ final class ProbeTests: XCTestCase {
         XCTAssertEqual(Probe.parseFrameRate("25"), 25.0, accuracy: 0.001)
         XCTAssertEqual(Probe.parseFrameRate(nil), 0)
     }
+
+    func testMatroskaAudioBitrateFallsBackToBPSTag() throws {
+        let json = #"""
+        {"streams":[
+          {"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+           "r_frame_rate":"24000/1001","avg_frame_rate":"24000/1001","pix_fmt":"yuv420p10le"},
+          {"index":1,"codec_type":"audio","codec_name":"dts","profile":"DTS-HD MA","channels":8,
+           "sample_rate":"48000","tags":{"BPS":"3517621","language":"eng"}}
+        ],"format":{"duration":"100.0","size":"1000","format_name":"matroska,webm"}}
+        """#
+        let metadata = try Probe.parse(data: Data(json.utf8))
+        XCTAssertEqual(metadata.audioTracks.first?.bitrate, 3_517_621)
+        XCTAssertEqual(metadata.audioTracks.first?.profile, "DTS-HD MA")
+    }
+
+    func testVFRSourceUsesAverageFrameRate() {
+        XCTAssertEqual(Probe.encodeFrameRate(real: "120/1", average: "30000/1001"), 29.97, accuracy: 0.01)
+        XCTAssertEqual(Probe.encodeFrameRate(real: "24000/1001", average: "5996544/250065"), 23.976, accuracy: 0.001)
+        XCTAssertEqual(Probe.encodeFrameRate(real: "25/1", average: "0/0"), 25)
+    }
 }

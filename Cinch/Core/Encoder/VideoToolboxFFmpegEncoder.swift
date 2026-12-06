@@ -94,6 +94,11 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
             "-allow_sw",  "0",
             "-g",         "\(Int((video?.frameRate ?? 24) * 2))"
         ]
+        // Resample to the exact rate the muxer stamps on the raw stream, so VFR
+        // sources and late-starting video stay in sync with the audio.
+        if let rate = video?.frameRate, rate.isFinite, rate > 0 {
+            args.append(contentsOf: ["-fps_mode", "cfr", "-r", String(rate)])
+        }
         if video?.colorPrimaries != nil {
             args.append(contentsOf: ["-color_primaries", video!.colorPrimaries ?? "bt2020"])
         }

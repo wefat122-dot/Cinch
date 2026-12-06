@@ -4,11 +4,13 @@ import XCTest
 final class MP4MuxerTests: XCTestCase {
     private let video = URL(fileURLWithPath: "/tmp/cinch.hevc")
     private let source = URL(fileURLWithPath: "/tmp/in.mkv")
+    private let tracksURL = URL(fileURLWithPath: "/tmp/cinch.tracks.mp4")
     private let output = URL(fileURLWithPath: "/tmp/out.mp4")
 
-    private func audioTrack(codec: String, index: Int, lang: String? = "eng") -> AudioTrack {
+    private func audioTrack(codec: String, index: Int, channels: Int = 2, lang: String? = "eng") -> AudioTrack {
         AudioTrack(
-            index: index, codec: codec, channels: 2, channelLayout: "stereo",
+            index: index, codec: codec, channels: channels,
+            channelLayout: channels >= 6 ? "5.1" : "stereo",
             sampleRate: 48000, bitrate: nil, language: lang,
             title: nil, isDefault: index == 0,
             isCommentary: false, isAtmos: false
@@ -21,110 +23,127 @@ final class MP4MuxerTests: XCTestCase {
                       isGraphical: codec == "hdmv_pgs_subtitle")
     }
 
-    func testArgsIncludeFaststart() {
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [], subtitlePlan: .defaultPlan,
-            subtitleTracks: []
+    private func trackArgs(
+        _ audio: [AudioTrackPlan], subtitlePlan: SubtitlePlan = .defaultPlan, subs: [SubtitleTrack] = []
+    ) -> [String]? {
+        MP4Muxer.buildTrackArguments(
+            sourceURL: source, outputURL: tracksURL,
+            audioPlan: audio, subtitlePlan: subtitlePlan, subtitleTracks: subs
         )
-        XCTAssertTrue(args.contains("+faststart"))
-        XCTAssertTrue(args.contains(output.path))
     }
 
-    func testVideoIsTaggedHvc1ForAppleDevices() {
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [], subtitlePlan: .defaultPlan,
-            subtitleTracks: []
-        )
-        let tagIndex = try? XCTUnwrap(args.firstIndex(of: "-tag:v:0"))
-        XCTAssertEqual(tagIndex.map { args[$0 + 1] }, "hvc1")
+    private func value(after flag: String, in args: [String]) -> String? {
+        args.firstIndex(of: flag).map { args[$0 + 1] }
     }
 
-    func testPassthroughAudioCopy() {
-        let plan = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 0),
-                                  include: true, action: .passthrough)
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [plan], subtitlePlan: .defaultPlan,
-            subtitleTracks: []
-        )
-        XCTAssertTrue(args.contains("1:a:0"))
-        XCTAssertTrue(args.contains("-c:a:0"))
-        XCTAssertTrue(args.contains("copy"))
+    // MARK: - Track stage
+
+    func testNoTracksMeansNoTrackStage() {
+        XCTAssertNil(trackArgs([]))
     }
 
-    func testDolbyStereoDownmixUsesAC3192kAndPLIIFilter() {
-        let plan = AudioTrackPlan(source: audioTrack(codec: "truehd", index: 0),
+    func testPassthroughAudioCopy() throws {
+        let plan = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 0), include: true, action: .passthrough)
+        let args = try XCTUnwrap(trackArgs([plan]))
+        XCTAssertTrue(args.contains("0:a:0"))
+        XCTAssertEqual(value(after: "-c:a:0", in: args), "copy")
+        XCTAssertEqual(args.suffix(3), ["-f", "mp4", tracksURL.path])
+    }
+
+    func testDolbyStereoDownmixUsesAC3192kAndPLIIFilter() throws {
+        let plan = AudioTrackPlan(source: audioTrack(codec: "truehd", index: 0, channels: 8),
                                   include: true, action: .downmixDolbyStereo)
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [plan], subtitlePlan: .defaultPlan,
-            subtitleTracks: []
-        )
-        XCTAssertTrue(args.contains("ac3"))
-        XCTAssertTrue(args.contains("192k"))
-        XCTAssertTrue(args.contains(DownmixMatrix.proLogicIIFilter))
+        let args = try XCTUnwrap(trackArgs([plan]))
+        XCTAssertEqual(value(after: "-c:a:0", in: args), "ac3")
+        XCTAssertEqual(value(after: "-b:a:0", in: args), "192k")
+        XCTAssertEqual(value(after: "-filter:a:0", in: args), DownmixMatrix.proLogicIIFilter)
     }
 
-    func testExcludedAudioIsSkipped() {
-        let drop = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 0),
-                                  include: false, action: .passthrough)
-        let keep = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 1),
+    func testManualTrueHDPassthroughIsConvertedInsteadOfBreakingTheMux() throws {
+        let plan = AudioTrackPlan(source: audioTrack(codec: "truehd", index: 0, channels: 8),
                                   include: true, action: .passthrough)
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [drop, keep], subtitlePlan: .defaultPlan,
-            subtitleTracks: []
-        )
-        // Only the second audio should be mapped.
-        XCTAssertFalse(args.contains("1:a:0"))
-        XCTAssertTrue(args.contains("1:a:1"))
+        let args = try XCTUnwrap(trackArgs([plan]))
+        XCTAssertEqual(value(after: "-c:a:0", in: args), "ac3")
+        XCTAssertEqual(value(after: "-filter:a:0", in: args), DownmixMatrix.surround51Filter)
+        XCTAssertFalse(args.contains("copy"))
     }
 
-    func testTextSubsAreCopiedAsMovText_GraphicalAreDropped() {
-        let subs = [
-            subTrack(codec: "subrip", index: 0, lang: "eng"),
-            subTrack(codec: "hdmv_pgs_subtitle", index: 1, lang: "chi"),
-        ]
+    func testExcludedAudioIsSkipped() throws {
+        let drop = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 0), include: false, action: .passthrough)
+        let keep = AudioTrackPlan(source: audioTrack(codec: "ac3", index: 1), include: true, action: .passthrough)
+        let args = try XCTUnwrap(trackArgs([drop, keep]))
+        XCTAssertFalse(args.contains("0:a:0"))
+        XCTAssertTrue(args.contains("0:a:1"))
+    }
+
+    func testTextSubsBecomeMovText_GraphicalAreDropped() throws {
+        let subs = [subTrack(codec: "subrip", index: 0, lang: "eng"),
+                    subTrack(codec: "hdmv_pgs_subtitle", index: 1, lang: "chi")]
+        let args = try XCTUnwrap(trackArgs([], subs: subs))
+        XCTAssertTrue(args.contains("0:s:0"))
+        XCTAssertFalse(args.contains("0:s:1"))
+        XCTAssertEqual(value(after: "-c:s:0", in: args), "mov_text")
+    }
+
+    func testExternalSoftSubIsSecondInput() throws {
+        var plan = SubtitlePlan.defaultPlan
+        plan.externalSubtitle = .embedSoft(url: URL(fileURLWithPath: "/tmp/subs.srt"))
+        let args = try XCTUnwrap(trackArgs([], subtitlePlan: plan, subs: [subTrack(codec: "subrip", index: 0, lang: "eng")]))
+        XCTAssertTrue(args.contains("/tmp/subs.srt"))
+        XCTAssertTrue(args.contains("1:s:0"))
+        XCTAssertEqual(value(after: "-c:s:1", in: args), "mov_text")
+    }
+
+    // MARK: - Final stage
+
+    private func finalArgs(
+        tracks: PreparedTracks?, subtitlePlan: SubtitlePlan = .defaultPlan, subs: [SubtitleTrack] = []
+    ) -> [String] {
+        MP4Muxer.buildFinalArguments(
+            videoURL: video, frameRate: 24, tracks: tracks, outputURL: output,
+            subtitlePlan: subtitlePlan, subtitleTracks: subs
+        )
+    }
+
+    func testFinalArgsIncludeFaststartAndHvc1() {
+        let args = finalArgs(tracks: nil)
+        XCTAssertTrue(args.contains("+faststart"))
+        XCTAssertEqual(value(after: "-tag:v:0", in: args), "hvc1")
+        XCTAssertEqual(args.suffix(3), ["-f", "mp4", output.path])
+        XCTAssertFalse(args.contains("1:a?"))
+    }
+
+    func testFinalArgsCopyPreparedTracksAndKeepTheirOffset() {
+        let tracks = PreparedTracks(url: tracksURL, startOffset: 0.5, bytes: 1000)
+        let args = finalArgs(tracks: tracks)
+        XCTAssertEqual(value(after: "-itsoffset", in: args), "0.500000")
+        XCTAssertTrue(args.contains(tracksURL.path))
+        XCTAssertTrue(args.contains("1:a?"))
+        XCTAssertTrue(args.contains("1:s?"))
+        XCTAssertEqual(value(after: "-c:a", in: args), "copy")
+    }
+
+    func testNoOffsetFlagWhenTracksStartWithVideo() {
+        let args = finalArgs(tracks: PreparedTracks(url: tracksURL, startOffset: 0, bytes: 1))
+        XCTAssertFalse(args.contains("-itsoffset"))
+    }
+
+    func testDefaultLanguageSubtitleIsDefaultForced() {
         var plan = SubtitlePlan.defaultPlan
         plan.defaultLanguage = "eng"
-
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [],
-            subtitlePlan: plan,
-            subtitleTracks: subs
-        )
-        XCTAssertTrue(args.contains("1:s:0"))
-        XCTAssertFalse(args.contains("1:s:1"))
-        XCTAssertTrue(args.contains("mov_text"))
-        XCTAssertTrue(args.contains("-disposition:s:0"))
-        XCTAssertTrue(args.contains("default+forced"))
+        let subs = [subTrack(codec: "subrip", index: 0, lang: "chi"), subTrack(codec: "subrip", index: 1, lang: "eng")]
+        let args = finalArgs(tracks: PreparedTracks(url: tracksURL, startOffset: 0, bytes: 1), subtitlePlan: plan, subs: subs)
+        XCTAssertEqual(value(after: "-disposition:s:0", in: args), "0")
+        XCTAssertEqual(value(after: "-disposition:s:1", in: args), "default+forced")
     }
 
     func testExternalSoftSubIsDefaultAlongsideEmbeddedSubtitle() {
         var plan = SubtitlePlan.defaultPlan
         plan.externalSubtitle = .embedSoft(url: URL(fileURLWithPath: "/tmp/subs.srt"))
         plan.defaultLanguage = "eng"
-        let args = MP4Muxer.buildArguments(
-            videoURL: video, frameRate: 24,
-            sourceURL: source, outputURL: output,
-            audioPlan: [], subtitlePlan: plan,
-            subtitleTracks: [subTrack(codec: "subrip", index: 0, lang: "eng")]
-        )
-        XCTAssertTrue(args.contains("/tmp/subs.srt"))
-        XCTAssertTrue(args.contains("2:s:0"))
-        XCTAssertTrue(args.contains("1:s:0"))
-        let embeddedDisposition = args.firstIndex(of: "-disposition:s:0")
-        let externalDisposition = args.firstIndex(of: "-disposition:s:1")
-        XCTAssertEqual(embeddedDisposition.map { args[$0 + 1] }, "-default")
-        XCTAssertEqual(externalDisposition.map { args[$0 + 1] }, "default")
+        let args = finalArgs(tracks: PreparedTracks(url: tracksURL, startOffset: 0, bytes: 1),
+                             subtitlePlan: plan, subs: [subTrack(codec: "subrip", index: 0, lang: "eng")])
+        XCTAssertEqual(value(after: "-disposition:s:0", in: args), "0")
+        XCTAssertEqual(value(after: "-disposition:s:1", in: args), "default")
     }
 }

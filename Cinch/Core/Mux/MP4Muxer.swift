@@ -1,121 +1,139 @@
 import Foundation
 
-/// Assembles the final `.mp4` from:
-///   - raw HEVC elementary stream from the encoder
-///   - audio tracks of the original source (passthrough or downmixed)
-///   - text subtitles of the original source (graphical ones dropped)
-///
-/// Also handles an external .srt track: soft-embed or burn-in.
+/// Audio + subtitle tracks already converted for MP4, written before the video is
+/// encoded. Doing this first means
+///   - the video budget uses their real size instead of an estimate, and
+///   - a broken subtitle file or audio track fails in seconds, not after hours of encoding.
+struct PreparedTracks: Hashable, Sendable {
+    let url: URL
+    /// Start of the earliest track relative to the source's start, so a late
+    /// audio start survives the second mux.
+    let startOffset: TimeInterval
+    let bytes: Int64
+}
+
+/// Builds the two ffmpeg invocations that assemble the final `.mp4`:
+///   1. `buildTrackArguments`: source (+ external .srt) → audio/subtitle-only MP4
+///   2. `buildFinalArguments`: raw HEVC from the encoder + those tracks → output
 enum MP4Muxer {
-    static func buildArguments(
-        videoURL: URL,
-        frameRate: Double,
+    // MARK: - Stage 1: tracks
+
+    /// `nil` when nothing besides video would be written (ffmpeg refuses an
+    /// output without streams).
+    static func buildTrackArguments(
         sourceURL: URL,
         outputURL: URL,
         audioPlan: [AudioTrackPlan],
         subtitlePlan: SubtitlePlan,
         subtitleTracks: [SubtitleTrack]
-    ) -> [String] {
-        var args: [String] = ["-y", "-hide_banner"]
+    ) -> [String]? {
+        var args: [String] = ["-y", "-hide_banner", "-i", sourceURL.path]
 
-        args.append(contentsOf: ["-r", String(frameRate), "-i", videoURL.path])
-        args.append(contentsOf: ["-i", sourceURL.path])
-
-        // External subtitle input as #2 (if any)
         if case .embedSoft(let url) = subtitlePlan.externalSubtitle {
             args.append(contentsOf: ["-i", url.path])
         }
 
-        // Video: from the encoded raw HEVC (input #0), copy. AVFoundation only plays
-        // HEVC-in-MP4 tagged `hvc1`; ffmpeg defaults to `hev1` on stream copy.
-        args.append(contentsOf: ["-map", "0:v:0", "-c:v:0", "copy", "-tag:v:0", "hvc1"])
-
-        // Audio: each included plan takes the matching stream from input #1.
         var outputAudioIndex = 0
         for plan in audioPlan where plan.include {
-            let srcIndex = plan.source.index
-            args.append(contentsOf: ["-map", "1:a:\(srcIndex)"])
-            switch plan.action {
+            let a = outputAudioIndex
+            args.append(contentsOf: ["-map", "0:a:\(plan.source.index)"])
+            switch AudioTrackPlanner.effectiveAction(for: plan) {
             case .passthrough:
-                args.append(contentsOf: ["-c:a:\(outputAudioIndex)", "copy"])
+                args.append(contentsOf: ["-c:a:\(a)", "copy"])
             case .downmixDolbyStereo:
                 args.append(contentsOf: [
-                    "-c:a:\(outputAudioIndex)", "ac3",
-                    "-b:a:\(outputAudioIndex)", "192k",
-                    "-ac:a:\(outputAudioIndex)", "2",
-                    "-filter:a:\(outputAudioIndex)", DownmixMatrix.proLogicIIFilter
+                    "-c:a:\(a)", "ac3", "-b:a:\(a)", "192k",
+                    "-filter:a:\(a)", DownmixMatrix.proLogicIIFilter
                 ])
             case .downmixDolby51:
                 args.append(contentsOf: [
-                    "-c:a:\(outputAudioIndex)", "ac3",
-                    "-b:a:\(outputAudioIndex)", "640k",
-                    "-ac:a:\(outputAudioIndex)", "6"
+                    "-c:a:\(a)", "ac3", "-b:a:\(a)", "640k",
+                    "-filter:a:\(a)", DownmixMatrix.surround51Filter
                 ])
             case .transcodeAAC(let kbps):
-                args.append(contentsOf: [
-                    "-c:a:\(outputAudioIndex)", "aac",
-                    "-b:a:\(outputAudioIndex)", "\(kbps)k"
-                ])
+                args.append(contentsOf: ["-c:a:\(a)", "aac", "-b:a:\(a)", "\(kbps)k"])
             }
             if let lang = plan.source.language {
-                args.append(contentsOf: ["-metadata:s:a:\(outputAudioIndex)", "language=\(lang)"])
+                args.append(contentsOf: ["-metadata:s:a:\(a)", "language=\(lang)"])
             }
             outputAudioIndex += 1
         }
 
-        // Subtitles: embedded text tracks, dropped graphical ones.
         var outputSubtitleIndex = 0
         if subtitlePlan.includeEmbedded {
             for sub in SubtitlePlanner.includedTracks(from: subtitleTracks) {
-                args.append(contentsOf: ["-map", "1:s:\(sub.index)"])
-                args.append(contentsOf: ["-c:s:\(outputSubtitleIndex)", "mov_text"])
+                let s = outputSubtitleIndex
+                args.append(contentsOf: ["-map", "0:s:\(sub.index)", "-c:s:\(s)", "mov_text"])
                 if let lang = sub.language {
-                    args.append(contentsOf: ["-metadata:s:s:\(outputSubtitleIndex)", "language=\(lang)"])
+                    args.append(contentsOf: ["-metadata:s:s:\(s)", "language=\(lang)"])
                 }
                 outputSubtitleIndex += 1
             }
         }
-
         if case .embedSoft = subtitlePlan.externalSubtitle {
-            // Explicitly enable the imported subtitle instead of inheriting the
-            // source container's default track selection.
-            for index in 0..<outputSubtitleIndex {
-                args.append(contentsOf: ["-disposition:s:\(index)", "-default"])
-            }
-            args.append(contentsOf: [
-                "-map", "2:s:0",
-                "-c:s:\(outputSubtitleIndex)", "mov_text",
-                "-disposition:s:\(outputSubtitleIndex)", "default"
-            ])
-        } else if let defaultLang = subtitlePlan.defaultLanguage,
-                  let defaultOutIdx = Self.firstOutputIndex(
-                    matchingLanguage: defaultLang,
-                    subtitlePlan: subtitlePlan,
-                    subtitleTracks: subtitleTracks
-                  ) {
-            args.append(contentsOf: ["-disposition:s:\(defaultOutIdx)", "default+forced"])
+            args.append(contentsOf: ["-map", "1:s:0", "-c:s:\(outputSubtitleIndex)", "mov_text"])
+            outputSubtitleIndex += 1
         }
 
-        args.append("-movflags")
-        args.append("+faststart")
+        guard outputAudioIndex + outputSubtitleIndex > 0 else { return nil }
+        args.append(contentsOf: ["-f", "mp4", outputURL.path])
+        return args
+    }
 
+    // MARK: - Stage 2: final
+
+    static func buildFinalArguments(
+        videoURL: URL,
+        frameRate: Double,
+        tracks: PreparedTracks?,
+        outputURL: URL,
+        subtitlePlan: SubtitlePlan,
+        subtitleTracks: [SubtitleTrack]
+    ) -> [String] {
+        var args: [String] = ["-y", "-hide_banner"]
+        // The raw stream has no timestamps; stamp it at the rate the encoder resampled to.
+        args.append(contentsOf: ["-r", String(frameRate), "-i", videoURL.path])
+        if let tracks {
+            if tracks.startOffset > 0.0005 {
+                args.append(contentsOf: ["-itsoffset", String(format: "%.6f", tracks.startOffset)])
+            }
+            args.append(contentsOf: ["-i", tracks.url.path])
+        }
+
+        // AVFoundation only plays HEVC-in-MP4 tagged `hvc1`; ffmpeg defaults to `hev1`.
+        args.append(contentsOf: ["-map", "0:v:0", "-c:v:0", "copy", "-tag:v:0", "hvc1"])
+        if tracks != nil {
+            args.append(contentsOf: ["-map", "1:a?", "-map", "1:s?", "-c:a", "copy", "-c:s", "copy"])
+            args.append(contentsOf: subtitleDispositions(subtitlePlan: subtitlePlan, subtitleTracks: subtitleTracks))
+        }
+
+        args.append(contentsOf: ["-movflags", "+faststart"])
         // Explicit format: the session writes to a `.part` path first.
         args.append(contentsOf: ["-f", "mp4", outputURL.path])
         return args
     }
 
-    private static func firstOutputIndex(
-        matchingLanguage lang: String,
+    static func subtitleDispositions(
         subtitlePlan: SubtitlePlan,
         subtitleTracks: [SubtitleTrack]
-    ) -> Int? {
-        var idx = 0
-        if subtitlePlan.includeEmbedded {
-            for sub in SubtitlePlanner.includedTracks(from: subtitleTracks) {
-                if sub.language == lang { return idx }
-                idx += 1
+    ) -> [String] {
+        let embedded = subtitlePlan.includeEmbedded
+            ? SubtitlePlanner.includedTracks(from: subtitleTracks) : []
+        var args: [String] = []
+        if case .embedSoft = subtitlePlan.externalSubtitle {
+            // The imported file is what the user wants to see; switch the rest off.
+            for index in embedded.indices {
+                args.append(contentsOf: ["-disposition:s:\(index)", "0"])
+            }
+            args.append(contentsOf: ["-disposition:s:\(embedded.count)", "default"])
+        } else {
+            for index in embedded.indices {
+                let isDefault = subtitlePlan.defaultLanguage != nil
+                    && embedded[index].language == subtitlePlan.defaultLanguage
+                    && !embedded[..<index].contains { $0.language == subtitlePlan.defaultLanguage }
+                args.append(contentsOf: ["-disposition:s:\(index)", isDefault ? "default+forced" : "0"])
             }
         }
-        return nil
+        return args
     }
 }

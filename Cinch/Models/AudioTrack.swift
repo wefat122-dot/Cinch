@@ -12,4 +12,6 @@ struct AudioTrack: Hashable, Sendable {
     let isDefault: Bool
     let isCommentary: Bool
     let isAtmos: Bool
+    /// ffprobe `profile`, e.g. "DTS-HD MA".
+    var profile: String? = nil
 }

@@ -13,20 +13,25 @@ enum BitrateBudget {
         complexityCurve: ComplexityCurve,
         audioPlan: [AudioTrackPlan],
         subtitlePlan: SubtitlePlan,
-        textSubtitleCount: Int
+        textSubtitleCount: Int,
+        measuredTrackBytes: Int64? = nil
     ) -> BitrateCurve {
-        precondition(duration > 0, "duration must be > 0")
-        precondition(targetSizeMB > 0, "targetSizeMB must be > 0")
+        // Callers reject these earlier; never trap on bad input from a probe.
+        guard duration.isFinite, duration > 0, targetSizeMB > 0 else {
+            return BitrateCurve(avgBitrate: 0, segments: [], vbvMaxrate: 0, vbvBufsize: 0)
+        }
 
         let totalBytes = Int64(targetSizeMB) * 1024 * 1024
 
         // Container ~1 % + 100 KB per minute.
         let containerOverhead = totalBytes / 100 + Int64(duration / 60) * 100_000
 
-        let audioBytes = audioPlan.reduce(0) { $0 + $1.estimatedBytes(duration: duration) }
-        let subtitleBytes = subtitlePlan.estimatedBytes(duration: duration, textTrackCount: textSubtitleCount)
+        // Audio + subtitles: the real size once they've been converted, else an estimate.
+        let trackBytes = measuredTrackBytes
+            ?? audioPlan.reduce(0) { $0 + $1.estimatedBytes(duration: duration) }
+            + subtitlePlan.estimatedBytes(duration: duration, textTrackCount: textSubtitleCount)
 
-        let videoBytes = max(totalBytes - containerOverhead - audioBytes - subtitleBytes, 0)
+        let videoBytes = max(totalBytes - containerOverhead - trackBytes, 0)
         let avgVideoBitrate = Int(Double(videoBytes) * 8.0 / duration)   // bps
 
         let minSegment = Int(Double(avgVideoBitrate) * 0.5)

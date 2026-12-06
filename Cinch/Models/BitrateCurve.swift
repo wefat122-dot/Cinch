@@ -20,4 +20,15 @@ struct BitrateCurve: Hashable, Sendable {
             sum + Int64(Double(seg.bitrate) * (seg.end - seg.start))
         }
     }
+
+    /// Same shape, every rate multiplied by `factor` (used to correct an overshoot).
+    func scaled(by factor: Double) -> BitrateCurve {
+        func scale(_ value: Int) -> Int { max(1, Int((Double(value) * factor).rounded())) }
+        return BitrateCurve(
+            avgBitrate: scale(avgBitrate),
+            segments: segments.map { BitrateSegment(start: $0.start, end: $0.end, bitrate: scale($0.bitrate)) },
+            vbvMaxrate: scale(vbvMaxrate),
+            vbvBufsize: scale(vbvBufsize)
+        )
+    }
 }

@@ -76,14 +76,14 @@ final class EndToEndTranscodeTests: XCTestCase {
 
     private func leftovers() -> [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: workDir.path)) ?? []
-        return names.filter { $0 != "source.mkv" && $0 != "out.mp4" }
+        return names.filter { !$0.hasPrefix("source") && $0 != "out.mp4" && !$0.hasSuffix(".srt") }
     }
 
     // MARK: - Tests
 
     func testFastTierProducesPlayableHDR10MP4() async throws {
         let file = try await makeHDR10Clip(seconds: 2)
-        let session = TranscodeSession(encoder: VideoToolboxFFmpegEncoder(tempDirectory: workDir))
+        let session = TranscodeSession(encoder: VideoToolboxFFmpegEncoder(tempDirectory: workDir), tempDirectory: workDir)
         let output = try await session.run(job: job(for: file, tier: .fast)) { _ in }
 
         try await assertPlayableHDRMP4(output)
@@ -92,7 +92,7 @@ final class EndToEndTranscodeTests: XCTestCase {
 
     func testPreciseTierProducesPlayableHDR10MP4AndCleansStats() async throws {
         let file = try await makeHDR10Clip(seconds: 2)
-        let session = TranscodeSession(encoder: SoftwareEncoder(preset: .medium, tempDirectory: workDir))
+        let session = TranscodeSession(encoder: SoftwareEncoder(preset: .medium, tempDirectory: workDir), tempDirectory: workDir)
         let output = try await session.run(job: job(for: file, tier: .precise)) { _ in }
 
         try await assertPlayableHDRMP4(output)
@@ -101,7 +101,7 @@ final class EndToEndTranscodeTests: XCTestCase {
 
     func testCancelLeavesNoOutputOrIntermediates() async throws {
         let file = try await makeHDR10Clip(seconds: 20)
-        let session = TranscodeSession(encoder: SoftwareEncoder(preset: .medium, tempDirectory: workDir))
+        let session = TranscodeSession(encoder: SoftwareEncoder(preset: .medium, tempDirectory: workDir), tempDirectory: workDir)
         let started = expectation(description: "encoding started")
         started.assertForOverFulfill = false
 
@@ -123,5 +123,136 @@ final class EndToEndTranscodeTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("out.mp4").path))
         XCTAssertEqual(leftovers(), [])
         XCTAssertFalse(ProcessRegistry.shared.hasRunning)
+    }
+
+    // MARK: - Audio, sync, subtitles
+
+    private func mediaFile(_ url: URL) async throws -> MediaFile {
+        let metadata = try await Probe.probe(url: url)
+        return MediaFile(
+            url: url, metadata: metadata, state: .ready,
+            audioPlan: AudioTrackPlanner.plan(metadata.audioTracks),
+            subtitlePlan: SubtitlePlanner.plan(metadata.subtitleTracks)
+        )
+    }
+
+    private func streams(_ url: URL) async throws -> [[String: String]] {
+        let data = try await FFprobeProcess.run(arguments: [
+            "-v", "error", "-show_entries", "stream=codec_type,codec_name,start_time,duration",
+            "-of", "json", url.path
+        ])
+        struct Stream: Decodable {
+            let codec_type: String?, codec_name: String?, start_time: String?, duration: String?
+        }
+        struct Out: Decodable { let streams: [Stream] }
+        return try JSONDecoder().decode(Out.self, from: data).streams.map { s in
+            ["codec_type": s.codec_type, "codec_name": s.codec_name,
+             "start_time": s.start_time, "duration": s.duration].compactMapValues { $0 }
+        }
+    }
+
+    private func meanVolume(_ url: URL) async throws -> Double {
+        final class Log: @unchecked Sendable {
+            private let lock = NSLock()
+            private var text = ""
+            func append(_ chunk: String) { lock.withLock { text += chunk } }
+            var value: String { lock.withLock { text } }
+        }
+        let log = Log()
+        try await FFmpegProcess.run(arguments: [
+            "-hide_banner", "-i", url.path, "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"
+        ], onStderrChunk: { chunk in log.append(String(decoding: chunk, as: UTF8.self)) })
+        let line = try XCTUnwrap(log.value.split(separator: "\n").first { $0.contains("mean_volume:") })
+        let number = line.split(separator: ":").last!.replacingOccurrences(of: "dB", with: "")
+        return try XCTUnwrap(Double(number.trimmingCharacters(in: .whitespaces)))
+    }
+
+    func testSevenOneDownmixKeepsSurroundContent() async throws {
+        // Tone only in BL and SL — the old matrix subtracted one from the other.
+        let source = workDir.appendingPathComponent("source-71.mka")
+        let tone = "0.5*sin(2*PI*440*t)"
+        try await FFmpegProcess.run(arguments: [
+            "-v", "error", "-y", "-f", "lavfi",
+            "-i", "aevalsrc=0|0|0|0|\(tone)|0|\(tone)|0:c=7.1:s=48000:d=3",
+            "-c:a", "flac", source.path
+        ])
+        let track = AudioTrack(index: 0, codec: "flac", channels: 8, channelLayout: "7.1",
+                               sampleRate: 48000, bitrate: nil, language: nil, title: nil,
+                               isDefault: true, isCommentary: false, isAtmos: false)
+        let plan = AudioTrackPlan(source: track, include: true, action: .downmixDolbyStereo)
+        let tracks = try await FFmpegMuxer().prepareTracks(
+            sourceURL: source, outputURL: workDir.appendingPathComponent("out.mp4"),
+            duration: 3, audioPlan: [plan], subtitlePlan: .defaultPlan, subtitleTracks: []
+        ) { _, _, _ in }
+        let prepared = try XCTUnwrap(tracks)
+        XCTAssertGreaterThan(prepared.bytes, 0)
+        let volume = try await meanVolume(prepared.url)
+        XCTAssertGreaterThan(volume, -20, "surround content cancelled in the downmix")
+    }
+
+    func testLateVideoStartStaysInSync() async throws {
+        // Video starts 1 s after the audio.
+        let plain = try await makeHDR10Clip(seconds: 3)
+        let late = workDir.appendingPathComponent("source-late.mkv")
+        try await FFmpegProcess.run(arguments: [
+            "-v", "error", "-y", "-itsoffset", "1", "-i", plain.url.path,
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+            "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "ac3", late.path
+        ])
+        let file = try await mediaFile(late)
+        let session = TranscodeSession(encoder: VideoToolboxFFmpegEncoder(tempDirectory: workDir), tempDirectory: workDir)
+        let output = try await session.run(job: job(for: file, tier: .fast)) { _ in }
+
+        func end(_ s: [String: String]) -> Double {
+            (Double(s["start_time"] ?? "") ?? 0) + (Double(s["duration"] ?? "") ?? 0)
+        }
+        let out = try await streams(output)
+        let video = try XCTUnwrap(out.first { $0["codec_type"] == "video" })
+        let audio = try XCTUnwrap(out.first { $0["codec_type"] == "audio" })
+        XCTAssertEqual(end(video), end(audio), accuracy: 0.15, "video lost its 1 s start offset")
+        XCTAssertEqual(leftovers(), [])
+    }
+
+    func testGBKExternalSubtitleSoftEmbeds() async throws {
+        let file = try await makeHDR10Clip(seconds: 2)
+        let srt = workDir.appendingPathComponent("中文.srt")
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        try XCTUnwrap("1\n00:00:00,000 --> 00:00:01,500\n你好，世界\n".data(using: gb18030)).write(to: srt)
+
+        var gbkJob = job(for: file, tier: .fast)
+        gbkJob.subtitlePlan.externalSubtitle = .embedSoft(url: srt)
+        let session = TranscodeSession(encoder: VideoToolboxFFmpegEncoder(tempDirectory: workDir), tempDirectory: workDir)
+        let output = try await session.run(job: gbkJob) { _ in }
+
+        let out = try await streams(output)
+        XCTAssertEqual(out.filter { $0["codec_type"] == "subtitle" }.map { $0["codec_name"] }, ["mov_text"])
+        XCTAssertEqual(leftovers(), [])
+    }
+
+    func testDTSSourceIsConvertedForApplePlayback() async throws {
+        let source = workDir.appendingPathComponent("source-dts.mkv")
+        let plain = try await makeHDR10Clip(seconds: 2)
+        try await FFmpegProcess.run(arguments: [
+            "-v", "error", "-y", "-i", plain.url.path,
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+            "-c:a", "dca", "-strict", "-2", "-ac", "6", source.path
+        ])
+        let file = try await mediaFile(source)
+        XCTAssertEqual(file.metadata?.audioTracks.first?.codec, "dts")
+        var dtsJob = job(for: file, tier: .fast)
+        dtsJob.audioPlan = dtsJob.audioPlan.map { plan in
+            var forced = plan
+            forced.action = .passthrough   // what a user could pick before
+            return forced
+        }
+        let session = TranscodeSession(encoder: VideoToolboxFFmpegEncoder(tempDirectory: workDir), tempDirectory: workDir)
+        let output = try await session.run(job: dtsJob) { _ in }
+
+        let out = try await streams(output)
+        XCTAssertEqual(out.first { $0["codec_type"] == "audio" }?["codec_name"], "ac3")
+        let playable = try await AVURLAsset(url: output).load(.isPlayable)
+        XCTAssertTrue(playable)
     }
 }

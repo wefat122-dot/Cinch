@@ -68,7 +68,7 @@ struct AudioTrackPlan: Hashable, Sendable {
     func estimatedBytes(duration: TimeInterval) -> Int64 {
         guard include else { return 0 }
         let bitsPerSecond: Int
-        switch action {
+        switch AudioTrackPlanner.effectiveAction(for: self) {
         case .passthrough:
             bitsPerSecond = source.bitrate ?? Self.defaultBitrate(for: source)
         case .downmixDolbyStereo:
@@ -82,10 +82,11 @@ struct AudioTrackPlan: Hashable, Sendable {
     }
 
     private static func defaultBitrate(for track: AudioTrack) -> Int {
+        // Only reached when ffprobe has no bitrate (MKV without BPS tags).
         switch track.codec {
-        case "truehd", "dts":  return 2_000_000
+        case "flac", "alac":   return 700_000 * max(track.channels, 2)
         case "eac3":           return 768_000
-        case "ac3":            return 448_000
+        case "ac3":            return 640_000
         case "aac":            return 256_000
         default:               return 320_000
         }

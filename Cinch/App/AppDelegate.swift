@@ -16,6 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let openFiles { openFiles(urls) } else { pendingURLs.append(contentsOf: urls) }
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Nothing is running yet, so every leftover belongs to an earlier session.
+        // Synchronous: unlinking is quick, and a job must not start mid-sweep.
+        ScratchSweeper.sweep()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
