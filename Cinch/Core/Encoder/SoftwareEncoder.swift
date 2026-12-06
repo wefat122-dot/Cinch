@@ -36,7 +36,8 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
         let chain = VideoFilterBuilder.filterChain(
             subtitlePlan: job.subtitlePlan,
             scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
-            pixelFormat: "yuv420p10le"
+            pixelFormat: "yuv420p10le",
+            video: job.input.metadata?.video
         )
         defer {
             for url in chain?.tempFiles ?? [] {

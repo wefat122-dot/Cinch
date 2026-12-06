@@ -64,6 +64,26 @@ final class VideoFilterBuilderTests: XCTestCase {
         XCTAssertEqual(chain?.filter, "scale=w=1920:h=1080,format=yuv420p10le")
     }
 
+    func testBurnInTextSubtitleGetsDefaultStyle() throws {
+        let subtitle = try makeSubtitleFile("a.srt")
+        defer { try? FileManager.default.removeItem(at: subtitle.deletingLastPathComponent()) }
+        var plan = SubtitlePlan.defaultPlan
+        plan.externalSubtitle = .burnIn(url: subtitle)
+        let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
+        XCTAssertTrue(chain.filter.contains(":force_style='FontName=Heiti SC,"))
+        for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
+    }
+
+    func testBurnInASSKeepsAuthorStyle() throws {
+        let subtitle = try makeSubtitleFile("a.ass")
+        defer { try? FileManager.default.removeItem(at: subtitle.deletingLastPathComponent()) }
+        var plan = SubtitlePlan.defaultPlan
+        plan.externalSubtitle = .burnIn(url: subtitle)
+        let chain = try XCTUnwrap(VideoFilterBuilder.filterChain(subtitlePlan: plan, scaleFilter: nil))
+        XCTAssertFalse(chain.filter.contains("force_style"))
+        for url in chain.tempFiles { try? FileManager.default.removeItem(at: url) }
+    }
+
     func testSoftEmbedDoesNotProduceBurnIn() {
         var plan = SubtitlePlan.defaultPlan
         plan.externalSubtitle = .embedSoft(url: URL(fileURLWithPath: "/tmp/a.srt"))

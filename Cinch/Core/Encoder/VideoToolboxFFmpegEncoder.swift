@@ -27,7 +27,8 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         let chain = VideoFilterBuilder.filterChain(
             subtitlePlan: job.subtitlePlan,
             scaleFilter: job.input.resolution.scaleFilter(for: job.input.metadata?.video),
-            pixelFormat: "p010le"
+            pixelFormat: "p010le",
+            video: job.input.metadata?.video
         )
         defer {
             for url in chain?.tempFiles ?? [] {

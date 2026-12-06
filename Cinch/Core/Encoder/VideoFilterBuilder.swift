@@ -1,7 +1,7 @@
 import Foundation
 
 /// Builds the ffmpeg `-vf` filter chain for an encoder: burn-in external subtitles
-/// (if any) → scale (if any).  Returns `nil` when no filters are needed.
+/// (if any, text formats in `BurnInSubtitleStyle`) → scale (if any).  Returns `nil` when no filters are needed.
 ///
 /// Both the filter string and any extra paths that need to live past the call
 /// are returned – callers clean them up after ffmpeg exits.
@@ -19,7 +19,8 @@ enum VideoFilterBuilder {
     static func filterChain(
         subtitlePlan: SubtitlePlan,
         scaleFilter: String?,
-        pixelFormat: String? = nil
+        pixelFormat: String? = nil,
+        video: VideoStream? = nil
     ) -> VideoFilterChain? {
         var parts: [String] = []
         var temps: [URL] = []
@@ -27,7 +28,11 @@ enum VideoFilterBuilder {
         if case .burnIn(let url) = subtitlePlan.externalSubtitle {
             let safe = (try? Self.makeASCIIPath(for: url)) ?? url
             if safe != url { temps.append(safe) }
-            parts.append("subtitles=filename=\(escape(safe.path))")
+            var filter = "subtitles=filename=\(escape(safe.path))"
+            if BurnInSubtitleStyle.appliesTo(url) {
+                filter += ":force_style=\(escape(BurnInSubtitleStyle.forceStyle(for: video)))"
+            }
+            parts.append(filter)
         }
         if let scaleFilter {
             parts.append(scaleFilter)
