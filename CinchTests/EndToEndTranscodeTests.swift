@@ -115,6 +115,27 @@ final class EndToEndTranscodeTests: XCTestCase {
         XCTAssertLessThanOrEqual(size, target * 1.005, "over budget")
         XCTAssertGreaterThanOrEqual(size, target * 0.9, "budget badly under-used")
         XCTAssertEqual(leftovers(), [], "intermediate files left behind")
+
+        // A/V sync after concatenating chunks and muxing: every source frame once, and the video
+        // ends with the audio.
+        let sourceFrames = try await videoFrameCount(file.url)
+        XCTAssertEqual(sourceFrames, 120 * 24, "precondition: source frame count")
+        let outputFrames = try await videoFrameCount(output)
+        XCTAssertEqual(outputFrames, sourceFrames, "frames lost or duplicated at chunk boundaries")
+        let out = try await streams(output)
+        let videoDuration = try XCTUnwrap(Double(out.first { $0["codec_type"] == "video" }?["duration"] ?? ""))
+        let audioDuration = try XCTUnwrap(Double(out.first { $0["codec_type"] == "audio" }?["duration"] ?? ""))
+        XCTAssertLessThan(abs(videoDuration - audioDuration), 1.0 / 24,
+                          "video \(videoDuration) s vs audio \(audioDuration) s")
+    }
+
+    private func videoFrameCount(_ url: URL) async throws -> Int {
+        let data = try await FFprobeProcess.run(arguments: [
+            "-v", "error", "-select_streams", "v:0", "-count_packets",
+            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", url.path
+        ])
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try XCTUnwrap(Int(text), "ffprobe said \(text)")
     }
 
     func testFastTierSDR8Bit() async throws {
