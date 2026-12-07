@@ -22,7 +22,7 @@ final class EndToEndTranscodeTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    private func makeHDR10Clip(seconds: Int, noise: Int? = nil) async throws -> MediaFile {
+    private func makeHDR10Clip(seconds: Int, noise: Int? = nil, crf: Int = 28) async throws -> MediaFile {
         let url = workDir.appendingPathComponent("source.mkv")
         let x265 = "hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
             + "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):"
@@ -33,7 +33,7 @@ final class EndToEndTranscodeTests: XCTestCase {
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-t", "\(seconds)", "-map", "0:v", "-map", "1:a",
         ] + (noise.map { ["-vf", "noise=alls=\($0):allf=t"] } ?? []) + [
-            "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", x265,
+            "-c:v", "libx265", "-preset", "ultrafast", "-crf", "\(crf)", "-pix_fmt", "yuv420p10le", "-x265-params", x265,
             "-c:a", "ac3", url.path
         ])
         let metadata = try await Probe.probe(url: url)
@@ -91,21 +91,22 @@ final class EndToEndTranscodeTests: XCTestCase {
         XCTAssertEqual(leftovers(), [], "intermediate files left behind")
     }
 
+    /// The primary encoder alone, so a silent failure can't hide behind the fallback.
     private func fastSession() -> TranscodeSession {
-        TranscodeSession(
-            encoder: FallbackEncoder(
-                primary: ConstantQualityEncoder(tempDirectory: workDir),
-                fallback: VideoToolboxFFmpegEncoder(tempDirectory: workDir)),
-            tempDirectory: workDir)
+        TranscodeSession(encoder: ConstantQualityEncoder(tempDirectory: workDir), tempDirectory: workDir)
     }
 
     private func fileBytes(_ url: URL) throws -> Double {
         Double((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
     }
 
+    /// 120 s gives several chunks, so the closed loop actually runs. The source is near-visually-
+    /// lossless (crf 16) with light noise: that keeps 0.9 x source bitrate (the encoder's per-chunk
+    /// cap) above the target and keeps the quality floor (level 46) below it. At 80 MB the output
+    /// measured 0.93-0.99 x target for targets 68, 72, 80 and 92 MB.
     func testFastTierConstantQualityHDR10() async throws {
-        let file = try await makeHDR10Clip(seconds: 30, noise: 12)
-        let targetMB = 11
+        let file = try await makeHDR10Clip(seconds: 120, noise: 4, crf: 16)
+        let targetMB = 80
         let output = try await fastSession().run(job: job(for: file, tier: .fast, targetSizeMB: targetMB)) { _ in }
 
         try await assertPlayableHDRMP4(output)

@@ -43,8 +43,18 @@ final class FallbackEncoderTests: XCTestCase {
         return TranscodeJob(input: file, outputURL: URL(fileURLWithPath: "/tmp/out.mp4"), targetSizeMB: 5)
     }
 
+    private final class NoteSink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _notes: [String] = []
+        var notes: [String] { lock.withLock { _notes } }
+        func record(_ note: String) { lock.withLock { _notes.append(note) } }
+    }
+
+    private let sink = NoteSink()
+
     private func run(primary: StubEncoder, fallback: StubEncoder) async throws -> URL {
-        try await FallbackEncoder(primary: primary, fallback: fallback)
+        let sink = self.sink
+        return try await FallbackEncoder(primary: primary, fallback: fallback, logNote: { sink.record($0) })
             .encode(job: makeJob(), budget: budget) { _ in }
     }
 
@@ -57,6 +67,8 @@ final class FallbackEncoderTests: XCTestCase {
         XCTAssertEqual(primary.calls, 1)
         XCTAssertEqual(fallback.calls, 1)
         XCTAssertEqual(fallback.budgets, [budget], "fallback must get the same budget")
+        XCTAssertEqual(sink.notes.count, 1)
+        XCTAssertTrue(sink.notes[0].contains("boom"), "note must carry the primary error")
     }
 
     func testReturnsPrimaryResultWithoutFallback() async throws {
@@ -66,6 +78,7 @@ final class FallbackEncoderTests: XCTestCase {
         let url = try await run(primary: primary, fallback: fallback)
         XCTAssertEqual(url, primaryURL)
         XCTAssertEqual(fallback.calls, 0)
+        XCTAssertEqual(sink.notes, [])
     }
 
     func testDoesNotFallBackOnCancel() async {
@@ -78,6 +91,7 @@ final class FallbackEncoderTests: XCTestCase {
             XCTAssertEqual(error as? TranscodeError, .cancelled)
         }
         XCTAssertEqual(fallback.calls, 0)
+        XCTAssertEqual(sink.notes, [])
     }
 
     func testDoesNotFallBackOnCancellationError() async {

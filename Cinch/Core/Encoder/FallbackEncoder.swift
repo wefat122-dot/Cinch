@@ -7,6 +7,8 @@ struct FallbackEncoder: Encoder {
 
     let primary: any Encoder
     let fallback: any Encoder
+    /// Receives the reason for a fallback; by default it goes to the Cinch log directory.
+    var logNote: @Sendable (String) -> Void = { _ = FFmpegLogWriter.writeNote($0) }
 
     func encode(
         job: TranscodeJob,
@@ -33,7 +35,7 @@ struct FallbackEncoder: Encoder {
         budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
-        FFmpegLogWriter.writeNote("Primary encoder failed; falling back.\n\(job.input.url.lastPathComponent)\n\(error)")
+        logNote("Primary encoder failed; falling back.\n\(job.input.url.lastPathComponent)\n\(error)")
         return try await fallback.encode(job: job, budget: budget, progress: progress)
     }
 }
