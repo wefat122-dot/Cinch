@@ -24,6 +24,32 @@ final class ChunkPlannerTests: XCTestCase {
         XCTAssertEqual(c, [EncodeChunk(startFrame: 0, frameCount: 1640, isLast: true)])
     }
 
+    /// Under 1/60 fps a chunk can't hold a frame (maxFrames 0); this used to loop forever.
+    func testFrameRateTooLowForAChunkIsOneChunk() {
+        XCTAssertEqual(ChunkPlanner.chunks(totalFrames: 10, frameRate: 0.001, sceneChanges: [2000, 5000]),
+                       [EncodeChunk(startFrame: 0, frameCount: 10, isLast: true)])
+        XCTAssertEqual(ChunkPlanner.chunks(totalFrames: 1, frameRate: 0.01, sceneChanges: []),
+                       [EncodeChunk(startFrame: 0, frameCount: 1, isLast: true)])
+    }
+
+    func testOneFrameVideoIsOneChunk() {
+        XCTAssertEqual(ChunkPlanner.chunks(totalFrames: 1, frameRate: 24, sceneChanges: []),
+                       [EncodeChunk(startFrame: 0, frameCount: 1, isLast: true)])
+    }
+
+    /// A 4 s window rounds to 0 frames under 0.125 fps; every window must still hold a frame.
+    func testProbeWindowsAtVeryLowFrameRateHoldAFrame() {
+        for (frames, rate) in [(10, 0.001), (10, 0.1), (3, 0.1), (100, 0.01)] {
+            let w = ProbeSampler.windows(totalFrames: frames, frameRate: rate)
+            XCTAssertFalse(w.isEmpty, "\(frames) @ \(rate)")
+            for window in w {
+                XCTAssertGreaterThanOrEqual(window.frameCount, 1, "\(frames) @ \(rate)")
+                XCTAssertGreaterThanOrEqual(window.startFrame, 0, "\(frames) @ \(rate)")
+                XCTAssertLessThanOrEqual(window.startFrame + window.frameCount, frames, "\(frames) @ \(rate)")
+            }
+        }
+    }
+
     func testProbeWindowsShortClipIsWhole() {
         XCTAssertEqual(ProbeSampler.windows(totalFrames: 530, frameRate: 24),
                        [EncodeChunk(startFrame: 0, frameCount: 530, isLast: false)])

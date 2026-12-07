@@ -19,6 +19,8 @@ enum ChunkPlanner {
         guard totalFrames > 0, frameRate > 0 else { return [] }
         let minFrames = Int((minSeconds * frameRate).rounded(.up))
         let maxFrames = Int((maxSeconds * frameRate).rounded(.down))
+        // Under one frame per `maxSeconds` no chunk could hold a frame: encode the clip whole.
+        guard maxFrames > 0 else { return [EncodeChunk(startFrame: 0, frameCount: totalFrames, isLast: true)] }
         let tinyRemainder = Int((minSeconds / 2 * frameRate).rounded(.up))
         let cuts = Set(sceneChanges.map { Int(($0 * frameRate).rounded()) }
             .filter { $0 > 0 && $0 < totalFrames }).sorted()

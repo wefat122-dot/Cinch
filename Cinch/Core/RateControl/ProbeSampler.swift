@@ -11,8 +11,9 @@ enum ProbeSampler {
         if duration <= 6 * windowSeconds {
             return [EncodeChunk(startFrame: 0, frameCount: totalFrames, isLast: false)]
         }
-        let count = min(max(Int((duration * 0.03 / windowSeconds).rounded()), 3), 40)
-        let size = Int((windowSeconds * frameRate).rounded())
+        // At least one frame per window, and no more windows than fit side by side.
+        let size = min(max(Int((windowSeconds * frameRate).rounded()), 1), totalFrames)
+        let count = min(max(Int((duration * 0.03 / windowSeconds).rounded()), 3), 40, totalFrames / size)
         return (0..<count).map { i in
             let center = (Double(i) + 0.5) / Double(count) * Double(totalFrames)
             let start = min(max(Int((center - Double(size) / 2).rounded()), 0), totalFrames - size)
