@@ -28,7 +28,7 @@ final class RatePlannerTests: XCTestCase {
 
     func testHugeBudgetStopsAtMax() {
         XCTAssertEqual(RatePlanner.plan(chunks: [ChunkPlanInput(seconds: 10, complexity: 1)],
-                                        budget: .max / 2, model: model), .levels([72]))
+                                        budget: .max / 2, model: model), .levels([RatePlanner.maxLevel]))
     }
 
     func testSourceBitrateCap() {

@@ -5,10 +5,10 @@ struct ChunkPlanInput: Hashable, Sendable {
     let complexity: Double
 }
 
-/// Picks per-chunk quality levels (ffmpeg `-q:v`, even values on a 46…72 grid) so the predicted
+/// Picks per-chunk quality levels (ffmpeg `-q:v`, even values on a 46…74 grid) so the predicted
 /// total size fits a byte budget.
 enum RatePlanner {
-    static let minLevel = 46, maxLevel = 72, step = 2
+    static let minLevel = 46, maxLevel = 74, step = 2
 
     enum Outcome: Hashable, Sendable {
         case levels([Int])
