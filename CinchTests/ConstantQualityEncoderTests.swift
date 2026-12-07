@@ -28,14 +28,22 @@ final class ConstantQualityEncoderTests: XCTestCase {
         /// Real (non-probe) encode index at which to throw `CancellationError` after writing part of the output.
         let cancelAtRealCall: Int?
         let probeCalls: Int
+        /// Multiplier on every real (non-probe) encode: the probes underestimate the cost.
+        let realMultiplier: Double
+        /// k = 1 everywhere and no noise, so the fitted model is exact.
+        let uniform: Bool
 
         private let lock = NSLock()
         private var recorded: [Call] = []
+        private var written: [Int64] = []
         private var spiked = false
 
         init(frameRate: Double, totalFrames: Int, probeCalls: Int,
-             lastChunkSpike: Double = 1, cancelAtRealCall: Int? = nil) {
+             lastChunkSpike: Double = 1, cancelAtRealCall: Int? = nil,
+             realMultiplier: Double = 1, uniform: Bool = false) {
             self.frameRate = frameRate
+            self.realMultiplier = realMultiplier
+            self.uniform = uniform
             self.totalFrames = totalFrames
             self.probeCalls = probeCalls
             self.lastChunkSpike = lastChunkSpike
@@ -44,6 +52,8 @@ final class ConstantQualityEncoderTests: XCTestCase {
 
         var calls: [Call] { lock.withLock { recorded } }
         var realCalls: [Call] { Array(calls.dropFirst(probeCalls)) }
+        /// Bytes returned by each real encode, in call order.
+        var realBytes: [Int64] { lock.withLock { Array(written.dropFirst(probeCalls)) } }
 
         func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
                     progress: @Sendable @escaping (Double) -> Void) async throws -> Int64 {
@@ -56,9 +66,12 @@ final class ConstantQualityEncoderTests: XCTestCase {
                 }
                 return (recorded.count - 1, spike)
             }
-            let k = Double(chunk.startFrame) >= Double(totalFrames) * 2 / 3 ? 1.6 : 1
+            let k = !uniform && Double(chunk.startFrame) >= Double(totalFrames) * 2 / 3 ? 1.6 : 1
+            let noise = uniform ? 0 : Self.noise(chunk.startFrame, level)
+            let real = index >= probeCalls ? realMultiplier : 1
             let seconds = Double(chunk.frameCount) / frameRate
-            let n = Int64(seconds * exp(0.15 * Double(level)) * k * (1 + Self.noise(chunk.startFrame, level)) * spike)
+            let n = Int64(seconds * exp(0.15 * Double(level)) * k * (1 + noise) * spike * real)
+            lock.withLock { written.append(n) }
             if let cancelAt = cancelAtRealCall, index - probeCalls == cancelAt {
                 FileManager.default.createFile(atPath: output.path, contents: Data(count: 100))
                 throw CancellationError()
@@ -133,11 +146,13 @@ final class ConstantQualityEncoderTests: XCTestCase {
     }
 
     private func setUpRun(duration: Double, budgetBytes: Double? = nil, targetSizeMB: Int = 5000,
-                          spike: Double = 1, cancelAt: Int? = nil)
+                          spike: Double = 1, cancelAt: Int? = nil,
+                          realMultiplier: Double = 1, uniform: Bool = false)
         -> (FakeChunkRunner, TranscodeJob, EncodeBudget) {
         let fake = FakeChunkRunner(frameRate: fps, totalFrames: Int(duration * fps),
                                    probeCalls: 2 * probeWindows(duration: duration).count,
-                                   lastChunkSpike: spike, cancelAtRealCall: cancelAt)
+                                   lastChunkSpike: spike, cancelAtRealCall: cancelAt,
+                                   realMultiplier: realMultiplier, uniform: uniform)
         let budget = makeBudget(duration: duration, videoBytes: budgetBytes ?? level60Bytes(duration: duration))
         return (fake, makeJob(duration: duration, targetSizeMB: targetSizeMB), budget)
     }
@@ -218,6 +233,28 @@ final class ConstantQualityEncoderTests: XCTestCase {
         XCTAssertEqual(fake.realCalls, [], "only probe windows were encoded")
         XCTAssertEqual(fake.calls.count, 2 * probeWindows(duration: duration).count)
         XCTAssertEqual(try scratchFiles(), [])
+    }
+
+    func testOvershootAtFloorLevelThrowsBudgetTooSmall() async throws {
+        // The model (exact for the probes) says level 46 fits with 1 % to spare; real chunks cost 3×.
+        let duration = 600.0
+        let budgetBytes = duration * exp(0.15 * 46) * 1.01
+        let target = 5
+        let (fake, job, budget) = setUpRun(duration: duration, budgetBytes: budgetBytes, targetSizeMB: target,
+                                           realMultiplier: 3, uniform: true)
+        do {
+            _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTFail("expected budgetTooSmall")
+        } catch TranscodeError.budgetTooSmall(let minimumMB) {
+            XCTAssertFalse(fake.realCalls.isEmpty, "chunk 0 was feasible, so real chunks were encoded")
+            XCTAssertTrue(fake.realCalls.allSatisfy { $0.level == RatePlanner.minLevel })
+            let used = fake.realBytes.reduce(0, +)
+            let expected = (Double(used + Int64(target) * 1_048_576 - budget.videoBytes) / 1_048_576).rounded(.up)
+            XCTAssertEqual(Double(minimumMB), expected, accuracy: 1)
+            XCTAssertGreaterThan(minimumMB, target)
+        }
+        XCTAssertEqual(try scratchFiles(), [], "no chunk files and no partial output left")
     }
 
     func testTailCorrectionReencodesLastChunks() async throws {

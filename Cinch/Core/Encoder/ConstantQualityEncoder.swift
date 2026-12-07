@@ -139,6 +139,13 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                     encoded[index] = EncodedChunk(url: url, level: level, bytes: bytes, predictedBytes: predicted)
                 }
             }
+            // Still over with every chunk at the floor: no encode at this resolution can fit,
+            // and a whole-file retry with a smaller budget would land on the same floor.
+            if Double(used) > Double(budget.videoBytes) * Self.tailTolerance,
+               !encoded.contains(where: { $0.level > RatePlanner.minLevel }) {
+                let missing = Double(used + targetBytes - budget.videoBytes)
+                throw TranscodeError.budgetTooSmall(minimumMB: Int((missing / 1_048_576).rounded(.up)))
+            }
 
             try Task.checkCancellation()
             try Self.concatenate(encoded.map(\.url), into: outputURL, scratch: scratch)
