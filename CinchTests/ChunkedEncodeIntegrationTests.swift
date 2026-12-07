@@ -29,12 +29,18 @@ final class ChunkedEncodeIntegrationTests: XCTestCase {
         var value: String { lock.withLock { text } }
     }
 
-    private func makeSource(rate: String = "24000/1001", setpts: String? = nil, extra: [String] = []) async throws -> MediaFile {
+    /// `audio`: an AC-3 track, which starts 5 ms before the video (encoder priming), so the
+    /// file starts before the video does.
+    private func makeSource(rate: String = "24000/1001", setpts: String? = nil, extra: [String] = [],
+                            audio: Bool = false) async throws -> MediaFile {
         let url = workDir.appendingPathComponent("source.mkv")
         var lavfi = "testsrc2=size=1280x720:rate=\(rate)"
         if let setpts { lavfi += ",setpts='\(setpts)'" }
+        let audioArgs = audio
+            ? ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a", "-c:a", "ac3"]
+            : []
         try await FFmpegProcess.run(arguments: [
-            "-v", "error", "-y", "-f", "lavfi", "-i", lavfi, "-t", "40"] + extra + [
+            "-v", "error", "-y", "-f", "lavfi", "-i", lavfi] + audioArgs + ["-t", "40"] + extra + [
             "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
             "-x265-params", "log-level=error:keyint=96", url.path
         ])
@@ -151,6 +157,15 @@ final class ChunkedEncodeIntegrationTests: XCTestCase {
 
     func testChunkedMatchesSingleRunWithStartOffset() async throws {
         try await assertFrameIdentical(file: try await makeSource(extra: ["-output_ts_offset", "1.5"]))
+    }
+
+    /// The file starts before the video (audio priming): ffmpeg adds the file's start time to the
+    /// chunk's `-ss`, which used to push the first frame past half a frame, so `-fps_mode cfr`
+    /// duplicated it and every chunk after the first was a frame late.
+    func testChunkedMatchesSingleRunWhenAudioStartsFirst() async throws {
+        let file = try await makeSource(rate: "24", audio: true)
+        XCTAssertEqual(file.metadata?.audioTracks.count, 1, "precondition: has audio")
+        try await assertFrameIdentical(file: file)
     }
 
     func testBurnInAcrossChunkBoundary() async throws {

@@ -18,9 +18,12 @@ protocol ChunkEncoding: Sendable {
 
 /// Encodes one chunk with `hevc_videotoolbox` at a constant quality (`-q:v`).
 ///
-/// Chunks start `0.5` frame before their first frame (`-ss` before `-i`) so the seek lands on the
-/// right frame; burned-in subtitles are shifted back to source time. Concatenated chunks are
-/// frame-identical to a single-run encode.
+/// Chunks seek to `0.5` frame before their first frame (`-ss` before `-i`) so the seek lands on the
+/// right frame, then shift timestamps back by that half frame so the first frame sits on output
+/// slot 0, as it does in a single run. Left at +0.5 frame, `-fps_mode cfr` may round it up and
+/// duplicate it; ffmpeg also adds the file's start time to `-ss`, which pushes it past half a
+/// frame whenever audio starts before video (encoder priming). Burned-in subtitles are shifted
+/// back to source time. Concatenated chunks are frame-identical to a single-run encode.
 struct FFmpegChunkEncoder: ChunkEncoding {
     private let ffmpegURL: URL?
 
@@ -37,7 +40,8 @@ struct FFmpegChunkEncoder: ChunkEncoding {
             scaleFilter: job.input.resolution.scaleFilter(for: video),
             pixelFormat: "p010le",
             video: video,
-            timeOffset: Self.seekSeconds(startFrame: chunk.startFrame, frameRate: frameRate)
+            // Source time of the chunk's first frame: where `alignmentFilter` puts PTS 0.
+            timeOffset: Double(chunk.startFrame) / frameRate
         )
         defer {
             for url in chain?.tempFiles ?? [] {
@@ -77,7 +81,8 @@ struct FFmpegChunkEncoder: ChunkEncoding {
             "-fps_mode", "cfr", "-r", String(frameRate)
         ]
         args += VideoToolboxFFmpegEncoder.colorArguments(video: video)
-        if let filter { args += ["-vf", filter] }
+        let filters = [alignmentFilter(startFrame: chunk.startFrame, frameRate: frameRate), filter].compactMap { $0 }
+        if !filters.isEmpty { args += ["-vf", filters.joined(separator: ",")] }
         args += ["-an", "-sn", "-f", "hevc", output.path]
         return args
     }
@@ -86,6 +91,13 @@ struct FFmpegChunkEncoder: ChunkEncoding {
     static func seekSeconds(startFrame: Int, frameRate: Double) -> Double {
         guard startFrame > 0, frameRate > 0 else { return 0 }
         return (Double(startFrame) - 0.5) / frameRate
+    }
+
+    /// Moves the first frame from `seekSeconds` (half a frame early) to PTS 0; nil without a seek.
+    static func alignmentFilter(startFrame: Int, frameRate: Double) -> String? {
+        let seek = seekSeconds(startFrame: startFrame, frameRate: frameRate)
+        guard seek > 0 else { return nil }
+        return String(format: "setpts=PTS-%.6f/TB", Double(startFrame) / frameRate - seek)
     }
 
     private static func effectiveFrameRate(_ video: VideoStream?) -> Double {

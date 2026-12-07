@@ -33,7 +33,7 @@ final class ChunkArgumentsTests: XCTestCase {
         XCTAssertEqual(value("-g", in: args), "96")
         XCTAssertEqual(value("-fps_mode", in: args), "cfr")
         XCTAssertFalse(args.contains("-b:v"))
-        XCTAssertFalse(args.contains("-vf"))
+        XCTAssertEqual(value("-vf", in: args), "setpts=PTS-0.020854/TB", "half a frame back to PTS 0")
         XCTAssertLessThan(args.firstIndex(of: "-ss")!, args.firstIndex(of: "-i")!, "-ss must be an input option")
         XCTAssertEqual(args.last, "/o.hevc")
     }
@@ -51,6 +51,17 @@ final class ChunkArgumentsTests: XCTestCase {
             level: 60, filter: nil, output: URL(fileURLWithPath: "/o.hevc"))
         XCTAssertNotNil(value("-ss", in: last))
         XCTAssertFalse(last.contains("-frames:v"))
+
+        let scaled = FFmpegChunkEncoder.arguments(
+            job: job(fps: 24), chunk: EncodeChunk(startFrame: 700, frameCount: 259, isLast: true),
+            level: 60, filter: "scale=w=1920:h=1080", output: URL(fileURLWithPath: "/o.hevc"))
+        XCTAssertEqual(value("-vf", in: scaled), "setpts=PTS-0.020833/TB,scale=w=1920:h=1080",
+                       "aligned before any other filter")
+    }
+
+    func testAlignmentFilter() {
+        XCTAssertNil(FFmpegChunkEncoder.alignmentFilter(startFrame: 0, frameRate: 24))
+        XCTAssertEqual(FFmpegChunkEncoder.alignmentFilter(startFrame: 1440, frameRate: 24), "setpts=PTS-0.020833/TB")
     }
 
     func testColorArgumentsAreIncluded() {
