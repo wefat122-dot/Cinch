@@ -321,48 +321,89 @@ final class ConstantQualityEncoderTests: XCTestCase {
         XCTAssertGreaterThan(fake.realCalls.count, chunks.count + 1, "more than one retake")
     }
 
-    /// A uniform-cost short clip with a budget for exactly `level` (the next step doesn't fit),
-    /// where the first probe level q0 is `level + offset`.
-    private func shortClipRun(probeOffset: Int) throws -> (FakeChunkRunner, TranscodeJob, EncodeBudget, level: Int) {
+    /// A uniform-cost short clip (a single chunk, probed whole) with a budget for exactly `level`
+    /// (the next step doesn't fit), where the first probe level q0 is `level + offset`.
+    private func shortClipRun(probeOffset: Int, budgetScale: Double = 1.001)
+        throws -> (FakeChunkRunner, TranscodeJob, EncodeBudget, level: Int, chunk: EncodeChunk) {
         let duration = 20.0
-        let level = try XCTUnwrap(stride(from: RatePlanner.minLevel, through: 70, by: 2).first { level in
+        let level = try XCTUnwrap(stride(from: RatePlanner.minLevel, through: RatePlanner.maxLevel, by: 2).first { level in
             let bytes = duration * exp(0.15 * Double(level)) * 1.001
             let bpp = (bytes * 8 / duration) / (Double(width * height) * fps)
             return RatePlanner.initialProbeLevel(bitsPerPixel: bpp) == level + probeOffset
         }, "no level where q0 = level + \(probeOffset)")
-        let (fake, job, budget) = setUpRun(duration: duration, budgetBytes: duration * exp(0.15 * Double(level)) * 1.001,
+        let (fake, job, budget) = setUpRun(duration: duration,
+                                           budgetBytes: duration * exp(0.15 * Double(level)) * budgetScale,
                                            uniform: true)
-        return (fake, job, budget, level)
+        let chunk = try XCTUnwrap(ChunkPlanner.chunks(totalFrames: Int(duration * fps), frameRate: fps,
+                                                      sceneChanges: []).first)
+        XCTAssertTrue(chunk.isLast, "precondition: one chunk, probed with the real chunk")
+        return (fake, job, budget, level, chunk)
     }
 
-    func testWholeClipProbeIsReusedAtProbedLevel() async throws {
-        let (fake, job, budget, level) = try shortClipRun(probeOffset: 0)
-        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
-            .encode(job: job, budget: budget) { _ in }
-        let chunk = try XCTUnwrap(ChunkPlanner.chunks(totalFrames: Int(20 * fps), frameRate: fps, sceneChanges: []).first)
-        XCTAssertTrue(chunk.isLast)
-        // Probed with the real chunk itself, at q0 and q0 + 2, and nothing else.
-        XCTAssertEqual(fake.calls, [FakeChunkRunner.Call(chunk: chunk, level: level),
-                                    FakeChunkRunner.Call(chunk: chunk, level: level + 2)])
-        let probeBytes = try XCTUnwrap(fake.log.first { $0.call.level == level }?.bytes)
-        XCTAssertEqual(try fileSize(url), probeBytes)
-        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "the unused probe output is deleted")
+    private func call(_ chunk: EncodeChunk, _ level: Int) -> FakeChunkRunner.Call {
+        FakeChunkRunner.Call(chunk: chunk, level: level)
     }
 
-    func testWholeClipEncodesOnceAtUnprobedLevel() async throws {
-        let (fake, job, budget, level) = try shortClipRun(probeOffset: 2)
+    /// q0 fits and q0 + 2 is predicted (default slope, ×1.4) not to: one encode, and it is the output.
+    func testWholeClipFittingFirstProbeIsTheOnlyEncode() async throws {
+        let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: 0)
         let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
             .encode(job: job, budget: budget) { _ in }
-        let chunk = try XCTUnwrap(ChunkPlanner.chunks(totalFrames: Int(20 * fps), frameRate: fps, sceneChanges: []).first)
-        XCTAssertEqual(fake.calls, [FakeChunkRunner.Call(chunk: chunk, level: level + 2),
-                                    FakeChunkRunner.Call(chunk: chunk, level: level + 4),
-                                    FakeChunkRunner.Call(chunk: chunk, level: level)])
+        XCTAssertEqual(fake.calls, [call(chunk, level)])
+        XCTAssertEqual(try fileSize(url), fake.log.first?.bytes)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
+    /// The fake's real step (×1.35) is below the default slope's ×1.4, so from one step under the
+    /// budget's level, q0 + 2 is predicted over and q0 is kept although the next level would fit.
+    func testWholeClipFirstProbeKeptWhenNextStepPredictedOver() async throws {
+        let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: -2)
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(fake.calls, [call(chunk, level - 2)])
+        XCTAssertEqual(try fileSize(url), fake.log.first?.bytes)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
+    /// q0 is over the budget: the next lower level is probed and becomes the output.
+    func testWholeClipOverBudgetProbesLowerLevel() async throws {
+        let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: 2)
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(fake.calls, [call(chunk, level + 2), call(chunk, level)])
+        XCTAssertGreaterThan(Double(fake.log[0].bytes), Double(budget.videoBytes) * 1.003, "precondition: q0 over")
         XCTAssertEqual(try fileSize(url), fake.log.last?.bytes)
-        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "probe outputs are deleted")
+        XCTAssertLessThanOrEqual(Double(try fileSize(url)), Double(budget.videoBytes) * 1.003)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "the over-budget probe is deleted")
+    }
+
+    /// q0 is well under the budget (q0 + 2 predicted to fit): higher levels are probed, and the
+    /// highest that fits is the output.
+    func testWholeClipWellUnderBudgetProbesHigherLevel() async throws {
+        let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: -4)
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(fake.calls, [call(chunk, level - 4), call(chunk, level - 2), call(chunk, level)])
+        XCTAssertEqual(try fileSize(url), fake.log.last?.bytes)
+        XCTAssertLessThanOrEqual(Double(try fileSize(url)), Double(budget.videoBytes) * 1.003)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "the lower probes are deleted")
+    }
+
+    func testWholeClipBelowFloorThrowsBudgetTooSmall() async throws {
+        let (fake, job, budget, _, _) = try shortClipRun(probeOffset: 2, budgetScale: 0.05)
+        do {
+            _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTFail("expected budgetTooSmall")
+        } catch TranscodeError.budgetTooSmall(let minimumMB) {
+            XCTAssertGreaterThan(minimumMB, job.targetSizeMB)
+        }
+        XCTAssertEqual(fake.calls.count, 1, "the model says even the floor level can't fit")
+        XCTAssertEqual(try scratchFiles(), [])
     }
 
     func testWholeClipProbeFilesRemovedOnCancel() async throws {
-        let (fake, job, budget, _) = try shortClipRun(probeOffset: 2)
+        let (fake, job, budget, _, _) = try shortClipRun(probeOffset: 2)
         let task = Task { [dir] in
             try await ConstantQualityEncoder(runner: fake, tempDirectory: dir!)
                 .encode(job: job, budget: budget) { p in
@@ -374,7 +415,7 @@ final class ConstantQualityEncoderTests: XCTestCase {
             XCTFail("expected cancellation")
         } catch is CancellationError {
         }
-        XCTAssertEqual(fake.calls.count, 2, "cancelled after both probes were kept, before the real encode")
+        XCTAssertEqual(fake.calls.count, 1, "cancelled after the first (over-budget) probe, before the next")
         XCTAssertEqual(try scratchFiles(), [])
     }
 
