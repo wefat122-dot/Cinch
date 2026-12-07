@@ -95,8 +95,8 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 ? Self.sourceBitrateCap * Double(metadata.fileSize) / duration : .infinity
             let targetBytes = Int64(job.targetSizeMB) * 1_048_576
             func budgetTooSmall(needing bytes: Int64) -> TranscodeError {
-                let missing = Double(bytes + targetBytes - budget.videoBytes)
-                return .budgetTooSmall(minimumMB: Int((missing / 1_048_576).rounded(.up)))
+                .budgetTooSmall(minimumMB: Self.minimumMB(needing: bytes, videoBudget: budget.videoBytes,
+                                                          targetBytes: targetBytes))
             }
 
             let bitsPerPixel = (Double(budget.videoBytes) * 8 / duration)
@@ -256,6 +256,8 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     /// higher when there is room), always strictly between the best fit and the lowest miss so far.
     /// The model has `RateModel.defaultSlope` until two levels are probed. A probe fits when it is
     /// within `tailTolerance` of the budget and, above the floor, under the source-bitrate cap.
+    /// `budgetTooSmall` is only thrown once the floor level has been encoded and missed, so the
+    /// suggested size comes from its real bytes.
     private func encodeWholeClip(
         _ chunk: EncodeChunk, input: ChunkPlanInput, firstLevel: Int, budget: Int64,
         maxBytesPerSecond: Double, job: TranscodeJob, scratch: ScratchFiles,
@@ -295,9 +297,12 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                                     maxBytesPerSecond: maxBytesPerSecond) {
             case .levels(let levels):
                 planned = levels[0]
-            case .infeasible(let minimumBytes):
+            case .infeasible:
                 if bestFit != nil { break search }
-                throw tooSmall(probes[RatePlanner.minLevel]?.bytes ?? minimumBytes)
+                // The prediction can be far off this far from the probes: measure the floor
+                // before giving up (it is the output if it fits after all).
+                if let floor = probes[RatePlanner.minLevel] { throw tooSmall(floor.bytes) }
+                planned = RatePlanner.minLevel
             }
             let next = min(planned, (lowestMiss ?? .max) - RatePlanner.step)
             guard next > (bestFit ?? RatePlanner.minLevel - RatePlanner.step) else { break }
@@ -310,6 +315,17 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         for (other, probe) in probes where other != best { scratch.remove(probe.url) }
         let predicted = input.seconds * model.bytesPerSecond(level: best, complexity: input.complexity)
         return (EncodedChunk(url: chosen.url, level: best, bytes: chosen.bytes, predictedBytes: predicted), model)
+    }
+
+    /// Margin on the missing video bytes in the size suggested by `budgetTooSmall`.
+    static let suggestionMargin = 1.03
+
+    /// Target size (MiB) whose video budget holds `videoBytes` with `suggestionMargin` to spare on
+    /// what's missing. `BitrateBudget` takes 1 % of the target as container overhead (the rest of
+    /// what it subtracts doesn't depend on the target), so each extra video byte costs 1/0.99.
+    static func minimumMB(needing videoBytes: Int64, videoBudget: Int64, targetBytes: Int64) -> Int {
+        let missing = Double(max(videoBytes - videoBudget, 0)) * suggestionMargin / 0.99
+        return Int(((Double(targetBytes) + missing) / 1_048_576).rounded(.up))
     }
 
     /// Duration-weighted mean of the planned levels, on the even grid; the floor when infeasible.

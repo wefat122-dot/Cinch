@@ -271,8 +271,7 @@ final class ConstantQualityEncoderTests: XCTestCase {
             XCTAssertFalse(fake.realCalls.isEmpty, "chunk 0 was feasible, so real chunks were encoded")
             XCTAssertTrue(fake.realCalls.allSatisfy { $0.level == RatePlanner.minLevel })
             let used = fake.realBytes.reduce(0, +)
-            let expected = (Double(used + Int64(target) * 1_048_576 - budget.videoBytes) / 1_048_576).rounded(.up)
-            XCTAssertEqual(Double(minimumMB), expected, accuracy: 1)
+            XCTAssertEqual(minimumMB, expectedMinimumMB(needing: used, budget: budget, targetMB: target))
             XCTAssertGreaterThan(minimumMB, target)
         }
         XCTAssertEqual(try scratchFiles(), [], "no chunk files and no partial output left")
@@ -344,6 +343,13 @@ final class ConstantQualityEncoderTests: XCTestCase {
         FakeChunkRunner.Call(chunk: chunk, level: level)
     }
 
+    /// The target plus the missing video bytes with 3 % margin, grossed up for the 1 % container
+    /// overhead `BitrateBudget` takes off the target, in whole MiB rounded up.
+    private func expectedMinimumMB(needing bytes: Int64, budget: EncodeBudget, targetMB: Int) -> Int {
+        let missing = Double(bytes - budget.videoBytes) * 1.03 / 0.99
+        return Int(((Double(targetMB) * 1_048_576 + missing) / 1_048_576).rounded(.up))
+    }
+
     /// q0 fits and q0 + 2 is predicted (default slope, ×1.4) not to: one encode, and it is the output.
     func testWholeClipFittingFirstProbeIsTheOnlyEncode() async throws {
         let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: 0)
@@ -409,17 +415,72 @@ final class ConstantQualityEncoderTests: XCTestCase {
         XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
     }
 
-    func testWholeClipBelowFloorThrowsBudgetTooSmall() async throws {
-        let (fake, job, budget, _, _) = try shortClipRun(probeOffset: 2, budgetScale: 0.05)
+    /// The model (default slope after one probe) says even the floor can't fit: the floor is
+    /// encoded anyway, and the suggested size comes from its real bytes, not the prediction.
+    func testWholeClipBelowFloorThrowsBudgetTooSmallFromMeasuredFloor() async throws {
+        let (fake, job, budget, level, chunk) = try shortClipRun(probeOffset: 2, budgetScale: 0.05)
         do {
             _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
                 .encode(job: job, budget: budget) { _ in }
             XCTFail("expected budgetTooSmall")
         } catch TranscodeError.budgetTooSmall(let minimumMB) {
-            XCTAssertGreaterThan(minimumMB, job.targetSizeMB)
+            let floorBytes = try XCTUnwrap(fake.log.last?.bytes)
+            XCTAssertEqual(minimumMB, expectedMinimumMB(needing: floorBytes, budget: budget,
+                                                        targetMB: job.targetSizeMB))
         }
-        XCTAssertEqual(fake.calls.count, 1, "the model says even the floor level can't fit")
+        XCTAssertEqual(fake.calls, [call(chunk, level + 2), call(chunk, RatePlanner.minLevel)])
         XCTAssertEqual(try scratchFiles(), [])
+    }
+
+    /// The real curve is steeper than the default slope, so after the first probe the model
+    /// wrongly says the floor can't fit. The floor encode fits and is the output.
+    func testWholeClipFloorThatFitsDespitePredictionIsTheOutput() async throws {
+        let duration = 20.0
+        let rate: @Sendable (Int) -> Double = { exp(0.2 * Double($0)) }
+        let (fake, job, budget) = setUpRun(duration: duration, budgetBytes: duration * rate(46) * 1.001,
+                                           uniform: true, rate: rate)
+        let chunk = try XCTUnwrap(ChunkPlanner.chunks(totalFrames: Int(duration * fps), frameRate: fps,
+                                                      sceneChanges: []).first)
+        let bpp = (Double(budget.videoBytes) * 8 / duration) / (Double(width * height) * fps)
+        let q0 = RatePlanner.initialProbeLevel(bitsPerPixel: bpp)
+        let predictedFloor = duration * rate(q0) / pow(1.4, Double(q0 - RatePlanner.minLevel) / 2)
+        XCTAssertGreaterThan(predictedFloor, Double(budget.videoBytes), "precondition: floor predicted over")
+
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(fake.calls, [call(chunk, q0), call(chunk, RatePlanner.minLevel)])
+        XCTAssertEqual(try fileSize(url), fake.log.last?.bytes)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
+    func testSuggestedMinimumFormula() {
+        let mib: Int64 = 1_048_576
+        // 3 MiB missing → 3 × 1.03 / 0.99 = 3.12 MiB on top of the 10 MiB target → 14.
+        XCTAssertEqual(ConstantQualityEncoder.minimumMB(needing: 12 * mib, videoBudget: 9 * mib,
+                                                         targetBytes: 10 * mib), 14)
+        // 1000 MiB missing → 1040.4 MiB more.
+        XCTAssertEqual(ConstantQualityEncoder.minimumMB(needing: 4960 * mib, videoBudget: 3960 * mib,
+                                                         targetBytes: 4000 * mib), 5041)
+    }
+
+    /// Retrying at the suggested size leaves the video budget room for the bytes that were missing.
+    func testSuggestedMinimumLeavesRoomUnderBitrateBudget() {
+        for (duration, targetMB, missing) in [(20.0, 8, 300_000.0), (7200.0, 4000, 900_000_000.0),
+                                              (45.0, 16, 1.0)] {
+            let videoBytes = { (mb: Int) in
+                BitrateBudget.compute(duration: duration, targetSizeMB: mb, complexityCurve: .empty,
+                                      audioPlan: [], subtitlePlan: .defaultPlan, textSubtitleCount: 0,
+                                      measuredTrackBytes: 2_000_000).totalVideoBits / 8
+            }
+            let budget = videoBytes(targetMB)
+            let needed = budget + Int64(missing)
+            let suggested = ConstantQualityEncoder.minimumMB(needing: needed, videoBudget: budget,
+                                                              targetBytes: Int64(targetMB) * 1_048_576)
+            XCTAssertGreaterThanOrEqual(Double(videoBytes(suggested)), Double(budget) + missing * 1.02,
+                                        "\(duration) s, \(targetMB) MB")
+            XCTAssertLessThanOrEqual(Double(videoBytes(suggested - 1)), Double(budget) + missing * 1.03,
+                                     "not more than one MiB beyond the margin")
+        }
     }
 
     func testWholeClipProbeFilesRemovedOnCancel() async throws {
