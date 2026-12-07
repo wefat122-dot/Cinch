@@ -139,7 +139,7 @@ private struct DelayEncoder: Encoder {
 
     func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))

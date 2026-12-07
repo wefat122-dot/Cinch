@@ -2,7 +2,7 @@ import Foundation
 
 /// Tracks the "current segment" as encoded frame timestamps advance.
 ///
-/// Tiny stateful helper, pulled out of HardwareEncoder so it can be unit-tested.
+/// Tiny stateful helper, kept separate so it can be unit-tested.
 struct SegmentLookup {
     let segments: [BitrateSegment]
     private(set) var currentIndex: Int

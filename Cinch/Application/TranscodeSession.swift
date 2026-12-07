@@ -243,7 +243,7 @@ struct TranscodeSession: Sendable {
 
         try Task.checkCancellation()
         let textCount = SubtitlePlanner.includedTracks(from: subtitleTracks).count
-        var budget = BitrateBudget.compute(
+        var budget = EncodeBudget(curve: BitrateBudget.compute(
             duration: metadata.duration,
             targetSizeMB: job.targetSizeMB,
             complexityCurve: complexity,
@@ -251,13 +251,13 @@ struct TranscodeSession: Sendable {
             subtitlePlan: job.subtitlePlan,
             textSubtitleCount: textCount,
             measuredTrackBytes: tracks?.bytes
-        )
+        ), complexity: complexity)
         let targetBytes = Int64(job.targetSizeMB) * 1024 * 1024
 
         // 3. Encode + mux, then check the real size. One corrective re-encode if the
         //    encoder's rate control overshot.
         for attempt in 1...2 {
-            let encoded = try await encode(job: job, curve: budget, attempt: attempt, onProgress: onProgress)
+            let encoded = try await encode(job: job, budget: budget, attempt: attempt, onProgress: onProgress)
             scratch.add(encoded)
 
             try Task.checkCancellation()
@@ -278,25 +278,25 @@ struct TranscodeSession: Sendable {
             let videoBytes = Self.fileSize(encoded)
             scratch.remove(encoded)
             guard attempt == 1,
-                  let corrected = Self.correctedCurve(
-                    budget, outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes
+                  let factor = Self.correctionFactor(
+                    outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes
                   )
             else { return }
-            budget = corrected
+            budget = budget.scaled(by: factor)
             try? FileManager.default.removeItem(at: partialOutput)
         }
     }
 
     private func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         attempt: Int,
         onProgress: @Sendable @escaping (TranscodeProgress) -> Void
     ) async throws -> URL {
         try Task.checkCancellation()
         let totalPasses = self.totalPasses
         let isRetry = attempt > 1
-        return try await encoder.encode(job: job, curve: curve) { ep in
+        return try await encoder.encode(job: job, budget: budget) { ep in
             onProgress(.init(
                 stage: .encoding(pass: ep.pass, totalPasses: totalPasses, isRetry: isRetry),
                 fraction: ep.fraction,
@@ -311,6 +311,14 @@ struct TranscodeSession: Sendable {
     static func correctedCurve(
         _ curve: BitrateCurve, outputBytes: Int64, videoBytes: Int64, targetBytes: Int64
     ) -> BitrateCurve? {
+        correctionFactor(outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes)
+            .map { curve.scaled(by: $0) }
+    }
+
+    /// The factor to scale the video budget by, or `nil` when no correction is needed or possible.
+    static func correctionFactor(
+        outputBytes: Int64, videoBytes: Int64, targetBytes: Int64
+    ) -> Double? {
         guard outputBytes > 0, videoBytes > 0,
               Double(outputBytes) > Double(targetBytes) * sizeTolerance else { return nil }
         let otherBytes = outputBytes - videoBytes
@@ -319,7 +327,7 @@ struct TranscodeSession: Sendable {
         guard allowedVideo > 0 else { return nil }
         let factor = allowedVideo / Double(videoBytes)
         guard factor < 1 else { return nil }
-        return curve.scaled(by: factor)
+        return factor
     }
 
     static func fileSize(_ url: URL) -> Int64 {

@@ -21,7 +21,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
 
     func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
         let duration = job.input.metadata?.duration ?? 0
@@ -49,7 +49,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
         do {
             try await runPass(
                 pass: 1, statsFile: statsFile, outputURL: nil,
-                job: job, curve: curve, hdr10: hdr10,
+                job: job, curve: budget.curve, hdr10: hdr10,
                 primaries: primaries, transfer: transfer, matrix: matrix,
                 filterString: chain?.filter,
                 duration: duration, progress: progress
@@ -57,7 +57,7 @@ final class SoftwareEncoder: Encoder, @unchecked Sendable {
 
             try await runPass(
                 pass: 2, statsFile: statsFile, outputURL: outputURL,
-                job: job, curve: curve, hdr10: hdr10,
+                job: job, curve: budget.curve, hdr10: hdr10,
                 primaries: primaries, transfer: transfer, matrix: matrix,
                 filterString: chain?.filter,
                 duration: duration, progress: progress

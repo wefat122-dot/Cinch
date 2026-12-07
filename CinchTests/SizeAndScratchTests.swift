@@ -36,6 +36,16 @@ final class SubtitleTextNormalizerTests: XCTestCase {
 }
 
 final class SizeCorrectionTests: XCTestCase {
+    func testEncodeBudgetScalesCurveAndKeepsComplexity() {
+        let curve = BitrateCurve(avgBitrate: 8_000_000,
+                                 segments: [BitrateSegment(start: 0, end: 10, bitrate: 8_000_000)],
+                                 vbvMaxrate: 16_000_000, vbvBufsize: 28_800_000)
+        let b = EncodeBudget(curve: curve, complexity: .empty)
+        XCTAssertEqual(b.videoBytes, 10_000_000)
+        XCTAssertEqual(b.scaled(by: 0.5).videoBytes, 5_000_000)
+        XCTAssertEqual(b.scaled(by: 0.5).complexity, .empty)
+    }
+
     private let curve = BitrateCurve(
         avgBitrate: 10_000_000,
         segments: [BitrateSegment(start: 0, end: 10, bitrate: 8_000_000),

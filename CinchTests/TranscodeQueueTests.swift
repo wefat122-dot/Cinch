@@ -97,7 +97,7 @@ private struct SuccessfulEncoder: Encoder, @unchecked Sendable {
     static let totalPasses = 1
     func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
         progress(.init(pass: 1, fraction: 1.0, bytesWritten: 0))
@@ -109,7 +109,7 @@ private struct FailingEncoder: Encoder, @unchecked Sendable {
     static let totalPasses = 1
     func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
         throw TranscodeError.unsupportedSource("test")

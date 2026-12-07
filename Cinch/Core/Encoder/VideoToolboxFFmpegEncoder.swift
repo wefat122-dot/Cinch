@@ -18,7 +18,7 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
 
     func encode(
         job: TranscodeJob,
-        curve: BitrateCurve,
+        budget: EncodeBudget,
         progress: @Sendable @escaping (EncodeProgress) -> Void
     ) async throws -> URL {
         let duration = job.input.metadata?.duration ?? 0
@@ -37,7 +37,7 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         }
 
         let args = Self.buildArguments(
-            job: job, curve: curve,
+            job: job, curve: budget.curve,
             outputURL: outputURL, filterString: chain?.filter
         )
         let parser = FFmpegProgressParser(totalDuration: duration)
