@@ -43,6 +43,19 @@ enum FFmpegLogWriter {
         }
     }
 
+    /// Writes a free-form note (e.g. an encoder fallback reason) next to the ffmpeg logs.
+    @discardableResult
+    static func writeNote(_ text: String) -> URL? {
+        let url = directory().appendingPathComponent("note-\(filenameTimestamp()).log")
+        let body = "timestamp=\(ISO8601DateFormatter().string(from: Date()))\n\n\(text)\n"
+        do {
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     private static func filenameTimestamp() -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

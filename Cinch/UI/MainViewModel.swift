@@ -27,7 +27,13 @@ final class MainViewModel: ObservableObject {
     static let sizeRange: ClosedRange<Double> = 1...20
 
     static func defaultSession(for tier: EncoderTier) -> TranscodeSession {
-        TranscodeSession(encoder: tier == .precise ? SoftwareEncoder() : VideoToolboxFFmpegEncoder())
+        switch tier {
+        case .precise:
+            return TranscodeSession(encoder: SoftwareEncoder())
+        case .fast:
+            return TranscodeSession(encoder: FallbackEncoder(
+                primary: ConstantQualityEncoder(), fallback: VideoToolboxFFmpegEncoder()))
+        }
     }
 
     init(

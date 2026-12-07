@@ -1,6 +1,6 @@
 import Foundation
 
-// Usage: cinch-run <input> <legacy|precise> <targetMB> <out.mp4>
+// Usage: cinch-run <input> <legacy|fast|precise> <targetMB> <out.mp4>
 // Runs a full TranscodeSession and prints "RESULT seconds=<s> bytes=<n>" as the last line.
 
 @main
@@ -8,7 +8,7 @@ struct CinchRun {
     static func main() async {
         let args = CommandLine.arguments
         guard args.count == 5, let targetMB = Int(args[3]) else {
-            FileHandle.standardError.write(Data("usage: cinch-run <input> <legacy|precise> <targetMB> <out.mp4>\n".utf8))
+            FileHandle.standardError.write(Data("usage: cinch-run <input> <legacy|fast|precise> <targetMB> <out.mp4>\n".utf8))
             exit(2)
         }
         let inputURL = URL(fileURLWithPath: args[1])
@@ -19,6 +19,9 @@ struct CinchRun {
             let tier: EncoderTier
             switch mode {
             case "legacy": encoder = VideoToolboxFFmpegEncoder(); tier = .fast
+            case "fast":
+                encoder = FallbackEncoder(primary: ConstantQualityEncoder(), fallback: VideoToolboxFFmpegEncoder())
+                tier = .fast
             case "precise": encoder = SoftwareEncoder(); tier = .precise
             default: throw NSError(domain: "cinch-run", code: 2,
                                    userInfo: [NSLocalizedDescriptionKey: "unknown mode \(mode)"])

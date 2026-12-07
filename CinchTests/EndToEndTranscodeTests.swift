@@ -22,7 +22,7 @@ final class EndToEndTranscodeTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    private func makeHDR10Clip(seconds: Int) async throws -> MediaFile {
+    private func makeHDR10Clip(seconds: Int, noise: Int? = nil) async throws -> MediaFile {
         let url = workDir.appendingPathComponent("source.mkv")
         let x265 = "hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
             + "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):"
@@ -32,6 +32,7 @@ final class EndToEndTranscodeTests: XCTestCase {
             "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-t", "\(seconds)", "-map", "0:v", "-map", "1:a",
+        ] + (noise.map { ["-vf", "noise=alls=\($0):allf=t"] } ?? []) + [
             "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", x265,
             "-c:a", "ac3", url.path
         ])
@@ -43,10 +44,10 @@ final class EndToEndTranscodeTests: XCTestCase {
         )
     }
 
-    private func job(for file: MediaFile, tier: EncoderTier) -> TranscodeJob {
+    private func job(for file: MediaFile, tier: EncoderTier, targetSizeMB: Int = 20) -> TranscodeJob {
         TranscodeJob(
             input: file, outputURL: workDir.appendingPathComponent("out.mp4"),
-            tier: tier, targetSizeMB: 20,
+            tier: tier, targetSizeMB: targetSizeMB,
             audioPlan: file.audioPlan, subtitlePlan: file.subtitlePlan
         )
     }
@@ -88,6 +89,56 @@ final class EndToEndTranscodeTests: XCTestCase {
 
         try await assertPlayableHDRMP4(output)
         XCTAssertEqual(leftovers(), [], "intermediate files left behind")
+    }
+
+    private func fastSession() -> TranscodeSession {
+        TranscodeSession(
+            encoder: FallbackEncoder(
+                primary: ConstantQualityEncoder(tempDirectory: workDir),
+                fallback: VideoToolboxFFmpegEncoder(tempDirectory: workDir)),
+            tempDirectory: workDir)
+    }
+
+    private func fileBytes(_ url: URL) throws -> Double {
+        Double((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
+    }
+
+    func testFastTierConstantQualityHDR10() async throws {
+        let file = try await makeHDR10Clip(seconds: 30, noise: 12)
+        let targetMB = 11
+        let output = try await fastSession().run(job: job(for: file, tier: .fast, targetSizeMB: targetMB)) { _ in }
+
+        try await assertPlayableHDRMP4(output)
+        let target = Double(targetMB) * 1024 * 1024
+        let size = try fileBytes(output)
+        XCTAssertLessThanOrEqual(size, target * 1.005, "over budget")
+        XCTAssertGreaterThanOrEqual(size, target * 0.9, "budget badly under-used")
+        XCTAssertEqual(leftovers(), [], "intermediate files left behind")
+    }
+
+    func testFastTierSDR8Bit() async throws {
+        // The bundled ffmpeg has no libx264; h264_videotoolbox makes the 8-bit H.264 source.
+        let url = workDir.appendingPathComponent("source.mp4")
+        try await FFmpegProcess.run(arguments: [
+            "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "10", "-map", "0:v", "-map", "1:a",
+            "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", url.path
+        ])
+        let file = try await mediaFile(url)
+        XCTAssertEqual(file.metadata?.video.bitDepth, 8)
+
+        let targetMB = 8
+        let output = try await fastSession().run(job: job(for: file, tier: .fast, targetSizeMB: targetMB)) { _ in }
+
+        let probe = try await firstFrameSideData(output)
+        XCTAssertTrue(probe.contains("\"hvc1\""), "video must be tagged hvc1")
+        XCTAssertTrue(probe.contains("yuv420p10le"), "must be 10-bit")
+        let playable = try await AVURLAsset(url: output).load(.isPlayable)
+        XCTAssertTrue(playable)
+        XCTAssertLessThanOrEqual(try fileBytes(output), Double(targetMB) * 1024 * 1024 * 1.005)
     }
 
     func testPreciseTierProducesPlayableHDR10MP4AndCleansStats() async throws {
