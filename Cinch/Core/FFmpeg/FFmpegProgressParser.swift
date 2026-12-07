@@ -50,6 +50,12 @@ final class FFmpegProgressParser: @unchecked Sendable {
         return latestFPS
     }
 
+    /// Output time of the last progress line; nil before the first.
+    var seconds: TimeInterval? {
+        lock.lock(); defer { lock.unlock() }
+        return latestTimeCode == nil ? nil : latestSeconds
+    }
+
     var timeCode: String? {
         lock.lock(); defer { lock.unlock() }
         return latestTimeCode

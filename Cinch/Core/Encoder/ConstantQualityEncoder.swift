@@ -41,6 +41,38 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         let predictedBytes: Double
     }
 
+    /// Turns work done into `EncodeProgress`. Keeps the last ffmpeg speed and source timecode
+    /// between encodes, so the row's "fps  timecode" line doesn't blink at chunk boundaries.
+    private final class ProgressReporter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fps: Double?
+        private var timeCode: String?
+        private let totalWork: Double
+        private let frameRate: Double
+        private let sink: @Sendable (EncodeProgress) -> Void
+
+        init(totalWork: Double, frameRate: Double, sink: @Sendable @escaping (EncodeProgress) -> Void) {
+            self.totalWork = totalWork
+            self.frameRate = frameRate
+            self.sink = sink
+        }
+
+        /// `live` is the running encode's ffmpeg progress; `chunk` maps its time back to the
+        /// source. Without `chunk` (probe windows, which jump around the source) only the speed is kept.
+        func callAsFunction(_ framesDone: Double, bytes: Int64? = nil,
+                            live: ChunkProgress? = nil, chunk: EncodeChunk? = nil) {
+            let update: EncodeProgress = lock.withLock {
+                if let speed = live?.fps { fps = speed }
+                if let chunk, let seconds = live?.seconds {
+                    timeCode = FFmpegProgressParser.formatTime(Double(chunk.startFrame) / frameRate + seconds)
+                }
+                return EncodeProgress(pass: 1, fraction: min(framesDone / totalWork, 1),
+                                      bytesWritten: bytes, fps: fps, timeCode: timeCode)
+            }
+            sink(update)
+        }
+    }
+
     /// Temp files of one encode; whatever is left is deleted when the encode ends.
     private final class ScratchFiles {
         private(set) var urls: Set<URL> = []
@@ -81,9 +113,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         let totalWork = wholeClip
             ? Double(Self.maxProbeRounds * totalFrames)
             : Double(Self.maxProbeRounds * probeRoundFrames + totalFrames)
-        let report: @Sendable (Double, Int64?) -> Void = { framesDone, bytes in
-            progress(EncodeProgress(pass: 1, fraction: min(framesDone / totalWork, 1), bytesWritten: bytes))
-        }
+        let report = ProgressReporter(totalWork: totalWork, frameRate: fps, sink: progress)
 
         do {
             let video = metadata.video
@@ -109,18 +139,18 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 let result = try await encodeWholeClip(
                     chunks[0], input: inputs[0], firstLevel: firstProbeLevel, budget: budget.videoBytes,
                     maxBytesPerSecond: maxBytesPerSecond, job: job, scratch: scratch,
-                    tooSmall: budgetTooSmall(needing:), report: { report($0, nil) }
+                    tooSmall: budgetTooSmall(needing:), report: { report($0, live: $1, chunk: chunks[0]) }
                 )
                 model = result.model
                 encoded = [result.chunk]
                 used = result.chunk.bytes
-                report(totalWork, used)
+                report(totalWork, bytes: used)
             } else {
                 // 1. Probe, re-probing near the planned level while the plan lands away from the probes.
                 var probeLevel = firstProbeLevel
                 var fitted = try await probe(windows: sampled, level: probeLevel, job: job, fps: fps,
                                              curve: budget.complexity, scratch: scratch,
-                                             report: { report($0, nil) })
+                                             report: { report($0, live: $1) })
                 for round in 1..<Self.maxProbeRounds {
                     let planned = Self.plannedLevel(RatePlanner.plan(
                         chunks: inputs, budget: budget.videoBytes, model: fitted, maxBytesPerSecond: maxBytesPerSecond
@@ -132,11 +162,11 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                     let base = Double(round * probeRoundFrames)
                     fitted = try await probe(windows: sampled, level: probeLevel, job: job, fps: fps,
                                              curve: budget.complexity, scratch: scratch,
-                                             report: { report(base + $0, nil) })
+                                             report: { report(base + $0, live: $1) })
                 }
                 model = fitted
                 var framesDone = Self.maxProbeRounds * probeRoundFrames
-                report(Double(framesDone), nil)
+                report(Double(framesDone))
 
                 // 2. Closed loop.
                 for (index, chunk) in chunks.enumerated() {
@@ -157,15 +187,15 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
 
                     let url = scratch.add(chunkURL(job: job, name: "chunk-\(index)"))
                     let base = Double(framesDone), frames = Double(chunk.frameCount), usedBefore = used
-                    let bytes = try await runner.encode(chunk: chunk, level: level, job: job, output: url) { fraction in
-                        report(base + fraction * frames, usedBefore)
+                    let bytes = try await runner.encode(chunk: chunk, level: level, job: job, output: url) { p in
+                        report(base + p.fraction * frames, bytes: usedBefore, live: p, chunk: chunk)
                     }
                     let predicted = inputs[index].seconds
                         * model.bytesPerSecond(level: level, complexity: inputs[index].complexity)
                     encoded.append(EncodedChunk(url: url, level: level, bytes: bytes, predictedBytes: predicted))
                     used += bytes
                     framesDone += chunk.frameCount
-                    report(Double(framesDone), used)
+                    report(Double(framesDone), bytes: used)
                 }
             }
 
@@ -220,7 +250,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     /// Encodes every window at `level` and `level + step`; fits the model from the results.
     private func probe(
         windows: [EncodeChunk], level: Int, job: TranscodeJob, fps: Double, curve: ComplexityCurve,
-        scratch: ScratchFiles, report: @Sendable @escaping (Double) -> Void
+        scratch: ScratchFiles, report: @Sendable @escaping (Double, ChunkProgress?) -> Void
     ) async throws -> RateModel {
         var observations: [ProbeObservation] = []
         var framesDone = 0
@@ -232,11 +262,11 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 let url = scratch.add(chunkURL(job: job, name: "probe-\(index)-q\(probeLevel)"))
                 let base = Double(framesDone), frames = Double(window.frameCount)
                 let bytes = try await runner.encode(chunk: window, level: probeLevel, job: job, output: url) {
-                    report(base + $0 * frames)
+                    report(base + $0.fraction * frames, $0)
                 }
                 scratch.remove(url)
                 framesDone += window.frameCount
-                report(Double(framesDone))
+                report(Double(framesDone), nil)
                 // A zero sample would make the log-linear fit NaN.
                 if bytes > 0, seconds > 0 {
                     observations.append(ProbeObservation(level: probeLevel, seconds: seconds,
@@ -261,7 +291,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     private func encodeWholeClip(
         _ chunk: EncodeChunk, input: ChunkPlanInput, firstLevel: Int, budget: Int64,
         maxBytesPerSecond: Double, job: TranscodeJob, scratch: ScratchFiles,
-        tooSmall: (Int64) -> TranscodeError, report: @Sendable @escaping (Double) -> Void
+        tooSmall: (Int64) -> TranscodeError, report: @Sendable @escaping (Double, ChunkProgress?) -> Void
     ) async throws -> (chunk: EncodedChunk, model: RateModel) {
         func fits(_ level: Int, _ bytes: Int64) -> Bool {
             Double(bytes) <= Double(budget) * Self.tailTolerance
@@ -278,10 +308,10 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
             let url = scratch.add(chunkURL(job: job, name: "probe-0-q\(level)"))
             let base = Double(probes.count * chunk.frameCount), frames = Double(chunk.frameCount)
             let bytes = try await runner.encode(chunk: chunk, level: level, job: job, output: url) {
-                report(base + $0 * frames)
+                report(base + $0.fraction * frames, $0)
             }
             probes[level] = (url, bytes)
-            report(base + frames)
+            report(base + frames, nil)
             // A zero sample would make the log-linear fit NaN.
             if bytes > 0 {
                 observations.append(ProbeObservation(level: level, seconds: input.seconds,

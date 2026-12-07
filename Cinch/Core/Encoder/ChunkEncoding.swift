@@ -1,9 +1,19 @@
 import Foundation
 
+/// Progress of one chunk encode.
+struct ChunkProgress: Hashable, Sendable {
+    /// 0.0 – 1.0 of the chunk.
+    let fraction: Double
+    /// Encode speed in frames per second, when ffmpeg reports it.
+    var fps: Double? = nil
+    /// Seconds of the chunk encoded so far (0 is the chunk's first frame), when ffmpeg reports it.
+    var seconds: TimeInterval? = nil
+}
+
 protocol ChunkEncoding: Sendable {
     /// Encodes `chunk` of `job`'s source at `level` into raw HEVC at `output`; returns bytes written.
     func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
-                progress: @Sendable @escaping (Double) -> Void) async throws -> Int64
+                progress: @Sendable @escaping (ChunkProgress) -> Void) async throws -> Int64
 }
 
 /// Encodes one chunk with `hevc_videotoolbox` at a constant quality (`-q:v`).
@@ -19,7 +29,7 @@ struct FFmpegChunkEncoder: ChunkEncoding {
     }
 
     func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
-                progress: @Sendable @escaping (Double) -> Void) async throws -> Int64 {
+                progress: @Sendable @escaping (ChunkProgress) -> Void) async throws -> Int64 {
         let video = job.input.metadata?.video
         let frameRate = Self.effectiveFrameRate(video)
         let chain = VideoFilterBuilder.filterChain(
@@ -40,7 +50,8 @@ struct FFmpegChunkEncoder: ChunkEncoding {
         do {
             try await FFmpegProcess.run(arguments: args, ffmpegURL: ffmpegURL, onStderrChunk: { data in
                 parser.append(data)
-                progress(parser.fractionComplete)
+                progress(ChunkProgress(fraction: parser.fractionComplete, fps: parser.fps,
+                                       seconds: parser.seconds))
             })
         } catch {
             try? FileManager.default.removeItem(at: output)

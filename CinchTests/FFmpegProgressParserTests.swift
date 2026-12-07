@@ -24,6 +24,13 @@ final class FFmpegProgressParserTests: XCTestCase {
         XCTAssertEqual(parser.fps, 25.0)                  // keeps updating
     }
 
+    func testSecondsIsNilUntilTheFirstTimeLine() {
+        let parser = FFmpegProgressParser(totalDuration: 100)
+        XCTAssertNil(parser.seconds)
+        parser.append(Data("frame= 50 fps= 24 q=28.0 time=00:01:02.50\n".utf8))
+        XCTAssertEqual(try XCTUnwrap(parser.seconds), 62.5, accuracy: 0.001)
+    }
+
     func testParsesHMS() {
         XCTAssertEqual(FFmpegProgressParser.parseHMS("01:23:45.5")!, 5025.5, accuracy: 0.001)
         XCTAssertEqual(FFmpegProgressParser.parseHMS("00:00:00.0")!, 0)

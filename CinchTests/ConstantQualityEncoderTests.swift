@@ -68,7 +68,7 @@ final class ConstantQualityEncoderTests: XCTestCase {
         }
 
         func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
-                    progress: @Sendable @escaping (Double) -> Void) async throws -> Int64 {
+                    progress: @Sendable @escaping (ChunkProgress) -> Void) async throws -> Int64 {
             let isProbe = probeWindows.contains(chunk)
             let (realIndex, spike, earlier): (Int, Double, [Int64]) = lock.withLock {
                 var spike = 1.0
@@ -90,9 +90,16 @@ final class ConstantQualityEncoderTests: XCTestCase {
                 FileManager.default.createFile(atPath: output.path, contents: Data(count: 100))
                 throw CancellationError()
             }
+            progress(Self.halfway(chunk, frameRate: frameRate))
             FileManager.default.createFile(atPath: output.path, contents: Data(count: Int(n)))
-            progress(1)
+            progress(ChunkProgress(fraction: 1))
             return n
+        }
+
+        /// What ffmpeg reports halfway through `chunk`: an fps unique to the chunk, and the time.
+        static func halfway(_ chunk: EncodeChunk, frameRate: Double) -> ChunkProgress {
+            ChunkProgress(fraction: 0.5, fps: Double(1000 + chunk.startFrame),
+                          seconds: Double(chunk.frameCount) / frameRate / 2)
         }
 
         /// Deterministic value in [-0.05, 0.05].
@@ -236,6 +243,51 @@ final class ConstantQualityEncoderTests: XCTestCase {
         let probeFrames = Double(ConstantQualityEncoder.maxProbeRounds
             * 2 * probeWindows(duration: 300).reduce(0) { $0 + $1.frameCount })
         XCTAssertTrue(fractions.contains { abs($0 - probeFrames / (probeFrames + 300 * fps)) < 1e-9 })
+    }
+
+    private final class ProgressLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [EncodeProgress] = []
+        func append(_ p: EncodeProgress) { lock.withLock { stored.append(p) } }
+        var values: [EncodeProgress] { lock.withLock { stored } }
+    }
+
+    private func sourceTime(halfwayThrough chunk: EncodeChunk) -> String {
+        FFmpegProgressParser.formatTime(Double(chunk.startFrame) / fps
+            + FakeChunkRunner.halfway(chunk, frameRate: fps).seconds!)
+    }
+
+    /// The row shows "fps  timecode / duration" as the legacy encoder did: each chunk's ffmpeg
+    /// speed, and its time mapped back to the source. Probe windows jump around the source, so
+    /// they show their speed only.
+    func testProgressCarriesChunkSpeedAndSourceTime() async throws {
+        let (fake, job, budget) = setUpRun(duration: 300)
+        let log = ProgressLog()
+        _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget, progress: log.append)
+        let values = log.values
+        let windows = Set(probeWindows(duration: 300))
+        let chunks = ChunkPlanner.chunks(totalFrames: Int(300 * fps), frameRate: fps,
+                                         sceneChanges: budget.complexity.sceneChanges)
+        XCTAssertGreaterThan(chunks.count, 1, "precondition: several chunks")
+        for chunk in chunks {
+            XCTAssertTrue(values.contains { $0.fps == Double(1000 + chunk.startFrame)
+                && $0.timeCode == sourceTime(halfwayThrough: chunk) }, "chunk at \(chunk.startFrame)")
+        }
+        let firstChunkUpdate = try XCTUnwrap(values.firstIndex { $0.fps == 1000 && $0.timeCode != nil })
+        let probing = values[..<firstChunkUpdate]
+        XCTAssertTrue(probing.allSatisfy { $0.timeCode == nil }, "no timecode while probing windows")
+        XCTAssertTrue(windows.allSatisfy { w in probing.contains { $0.fps == Double(1000 + w.startFrame) } })
+        XCTAssertTrue(values[firstChunkUpdate...].allSatisfy { $0.fps != nil && $0.timeCode != nil },
+                      "the line stays up between chunks")
+    }
+
+    func testWholeClipProgressCarriesSpeedAndTime() async throws {
+        let (fake, job, budget, _, chunk) = try shortClipRun(probeOffset: 2)
+        let log = ProgressLog()
+        _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget, progress: log.append)
+        XCTAssertTrue(log.values.contains { $0.fps == 1000 && $0.timeCode == sourceTime(halfwayThrough: chunk) })
     }
 
     func testInfeasibleBudgetThrowsBeforeEncoding() async throws {
