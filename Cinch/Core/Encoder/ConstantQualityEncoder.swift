@@ -2,16 +2,22 @@ import Foundation
 
 /// Fast-tier encoder: hits the size budget with constant-quality (`-q:v`) chunks instead of ABR.
 ///
-/// 1. Probe-encodes short windows at two levels and fits a level → bitrate `RateModel`.
+/// 1. Probe-encodes short windows at two levels and fits a level → bitrate `RateModel`. The
+///    model is only trusted near the probed levels (VideoToolbox's rate curve flattens at low
+///    levels), so when the plan lands further away the windows are probed again there.
 /// 2. Splits the source into scene-aligned chunks and encodes them in order, re-planning the
 ///    remaining chunks after each one against the bytes actually left (closed loop).
-/// 3. If the result still overshoots by more than 0.3 %, re-encodes the last chunks one step lower
-///    (once; anything left over is `TranscodeSession`'s whole-file correction).
+/// 3. While the result overshoots by more than 0.3 %, re-encodes the last chunks one step lower.
+///    A stream over that limit is never returned: if lowering can't fix it, `budgetTooSmall`.
 /// 4. Concatenates the chunks into one raw HEVC stream.
 final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     static let totalPasses = 1
-    /// Video may exceed the budget by this much before the tail is re-encoded.
+    /// Video may exceed the budget by this much at most.
     static let tailTolerance = 1.003
+    /// First probe at the bits-per-pixel guess, then up to two more near the planned level.
+    static let maxProbeRounds = 3
+    /// Tail re-encode rounds before giving up with `budgetTooSmall`.
+    static let maxTailRounds = 4
     /// Fraction of the source's average bitrate a chunk may use at most.
     static let sourceBitrateCap = 0.9
 
@@ -61,22 +67,15 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         defer { scratch.removeAll() }
 
         let windows = ProbeSampler.windows(totalFrames: totalFrames, frameRate: fps)
-        let probeFrames = 2 * windows.reduce(0) { $0 + $1.frameCount }
-        let totalWork = Double(probeFrames + totalFrames)
+        let probeRoundFrames = 2 * windows.reduce(0) { $0 + $1.frameCount }
+        // Room for every probe round up front, so the fraction never goes backwards.
+        let totalWork = Double(Self.maxProbeRounds * probeRoundFrames + totalFrames)
         let report: @Sendable (Double, Int64?) -> Void = { framesDone, bytes in
             progress(EncodeProgress(pass: 1, fraction: min(framesDone / totalWork, 1), bytesWritten: bytes))
         }
 
         do {
             let video = metadata.video
-            let bitsPerPixel = (Double(budget.videoBytes) * 8 / duration)
-                / (Double(video.width) * Double(video.height) * fps)
-            let model = try await probe(
-                windows: windows, level: RatePlanner.initialProbeLevel(bitsPerPixel: bitsPerPixel),
-                job: job, fps: fps, curve: budget.complexity, scratch: scratch,
-                report: { report($0, nil) }
-            )
-
             let chunks = ChunkPlanner.chunks(totalFrames: totalFrames, frameRate: fps,
                                              sceneChanges: budget.complexity.sceneChanges)
             let inputs = chunks.map {
@@ -86,10 +85,37 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
             let maxBytesPerSecond = metadata.fileSize > 0
                 ? Self.sourceBitrateCap * Double(metadata.fileSize) / duration : .infinity
             let targetBytes = Int64(job.targetSizeMB) * 1_048_576
+            func budgetTooSmall(needing bytes: Int64) -> TranscodeError {
+                let missing = Double(bytes + targetBytes - budget.videoBytes)
+                return .budgetTooSmall(minimumMB: Int((missing / 1_048_576).rounded(.up)))
+            }
 
+            // 1. Probe, re-probing near the planned level while the plan lands away from the probes.
+            let bitsPerPixel = (Double(budget.videoBytes) * 8 / duration)
+                / (Double(video.width) * Double(video.height) * fps)
+            var probeLevel = RatePlanner.initialProbeLevel(bitsPerPixel: bitsPerPixel)
+            var model = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
+                                        curve: budget.complexity, scratch: scratch,
+                                        report: { report($0, nil) })
+            for round in 1..<Self.maxProbeRounds {
+                let planned = Self.plannedLevel(RatePlanner.plan(
+                    chunks: inputs, budget: budget.videoBytes, model: model, maxBytesPerSecond: maxBytesPerSecond
+                ), inputs: inputs)
+                let next = min(planned, RatePlanner.maxLevel - RatePlanner.step)
+                // The pair (p, p + step) predicts well from one step below to one step above it.
+                guard next < probeLevel - RatePlanner.step || next > probeLevel + 2 * RatePlanner.step else { break }
+                probeLevel = next
+                let base = Double(round * probeRoundFrames)
+                model = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
+                                        curve: budget.complexity, scratch: scratch,
+                                        report: { report(base + $0, nil) })
+            }
+            var framesDone = Self.maxProbeRounds * probeRoundFrames
+            report(Double(framesDone), nil)
+
+            // 2. Closed loop.
             var encoded: [EncodedChunk] = []
             var used: Int64 = 0
-            var framesDone = probeFrames
             for (index, chunk) in chunks.enumerated() {
                 try Task.checkCancellation()
                 let predictedSoFar = encoded.reduce(0) { $0 + $1.predictedBytes }
@@ -102,10 +128,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 case .levels(let levels):
                     level = levels[0]
                 case .infeasible(let minimumBytes):
-                    guard index > 0 else {
-                        let missing = Double(minimumBytes + targetBytes - budget.videoBytes)
-                        throw TranscodeError.budgetTooSmall(minimumMB: Int((missing / 1_048_576).rounded(.up)))
-                    }
+                    guard index > 0 else { throw budgetTooSmall(needing: minimumBytes) }
                     level = RatePlanner.minLevel
                 }
 
@@ -122,29 +145,40 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 report(Double(framesDone), used)
             }
 
-            if Double(used) > Double(budget.videoBytes) * Self.tailTolerance {
+            // 3. Tail rounds. One VideoToolbox step can save far less than the model says (or
+            //    nothing), so each round asks for the excess divided by the savings ratio last seen.
+            var savingsRatio = 1.0
+            for round in 1...Self.maxTailRounds {
+                guard Double(used) > Double(budget.videoBytes) * Self.tailTolerance,
+                      encoded.contains(where: { $0.level > RatePlanner.minLevel }) else { break }
+                let excess = Double(used - budget.videoBytes) / savingsRatio
                 let retakes = RatePlanner.tailCorrection(
                     levels: encoded.map(\.level), actualBytes: encoded.map(\.bytes),
-                    excess: used - budget.videoBytes, model: model
+                    excess: Int64(excess.rounded(.up)), model: model
                 )
+                var predictedSaving = 0.0, actualSaving: Int64 = 0
                 for (index, level) in retakes.sorted(by: { $0.key < $1.key }) {
                     try Task.checkCancellation()
-                    let url = scratch.add(chunkURL(job: job, name: "chunk-\(index)-retake"))
+                    let old = encoded[index]
+                    let url = scratch.add(chunkURL(job: job, name: "chunk-\(index)-retake-\(round)"))
                     let bytes = try await runner.encode(chunk: chunks[index], level: level, job: job,
                                                         output: url) { _ in }
-                    scratch.remove(encoded[index].url)
-                    used += bytes - encoded[index].bytes
-                    let predicted = inputs[index].seconds
-                        * model.bytesPerSecond(level: level, complexity: inputs[index].complexity)
-                    encoded[index] = EncodedChunk(url: url, level: level, bytes: bytes, predictedBytes: predicted)
+                    scratch.remove(old.url)
+                    let rate = { model.bytesPerSecond(level: $0, complexity: inputs[index].complexity) }
+                    predictedSaving += Double(old.bytes) * (1 - rate(level) / rate(old.level))
+                    actualSaving += old.bytes - bytes
+                    used += bytes - old.bytes
+                    encoded[index] = EncodedChunk(url: url, level: level, bytes: bytes,
+                                                  predictedBytes: inputs[index].seconds * rate(level))
+                }
+                if predictedSaving > 0 {
+                    savingsRatio = min(max(Double(actualSaving) / predictedSaving, 0.1), 1)
                 }
             }
-            // Still over with every chunk at the floor: no encode at this resolution can fit,
-            // and a whole-file retry with a smaller budget would land on the same floor.
-            if Double(used) > Double(budget.videoBytes) * Self.tailTolerance,
-               !encoded.contains(where: { $0.level > RatePlanner.minLevel }) {
-                let missing = Double(used + targetBytes - budget.videoBytes)
-                throw TranscodeError.budgetTooSmall(minimumMB: Int((missing / 1_048_576).rounded(.up)))
+            // Never hand back a stream over budget: the whole-file retry would start from the
+            // same probes and land in the same place.
+            if Double(used) > Double(budget.videoBytes) * Self.tailTolerance {
+                throw budgetTooSmall(needing: used)
             }
 
             try Task.checkCancellation()
@@ -190,6 +224,15 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
             throw TranscodeError.unsupportedSource("试编失败")
         }
         return model
+    }
+
+    /// Duration-weighted mean of the planned levels, on the even grid; the floor when infeasible.
+    private static func plannedLevel(_ outcome: RatePlanner.Outcome, inputs: [ChunkPlanInput]) -> Int {
+        guard case .levels(let levels) = outcome, !levels.isEmpty else { return RatePlanner.minLevel }
+        let seconds = inputs.reduce(0) { $0 + $1.seconds }
+        guard seconds > 0 else { return levels[0] }
+        let mean = zip(levels, inputs).reduce(0) { $0 + Double($1.0) * $1.1.seconds } / seconds
+        return Int(2 * (mean / 2).rounded())
     }
 
     /// `cinch-` prefix so `ScratchSweeper` finds anything a crash leaves behind.

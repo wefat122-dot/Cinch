@@ -17,62 +17,74 @@ final class ConstantQualityEncoderTests: XCTestCase {
     // MARK: - Fake
 
     /// Writes n = seconds × exp(0.15·level) × k × (1 + noise) bytes, where k is 1.6 in the last third
-    /// of the source and noise is a deterministic ±5 % per (startFrame, level).
+    /// of the source and noise is a deterministic ±5 % per (startFrame, level). `rate` replaces
+    /// exp(0.15·level)·k·(1 + noise) with a custom bytes-per-second curve.
     private final class FakeChunkRunner: ChunkEncoding, @unchecked Sendable {
         struct Call: Hashable { let chunk: EncodeChunk; let level: Int }
 
         let frameRate: Double
         let totalFrames: Int
+        /// Calls on these chunks are probes; everything else is a real chunk.
+        let probeWindows: Set<EncodeChunk>
         /// Multiplier applied once, to the first encode of the last chunk.
         let lastChunkSpike: Double
         /// Real (non-probe) encode index at which to throw `CancellationError` after writing part of the output.
         let cancelAtRealCall: Int?
-        let probeCalls: Int
         /// Multiplier on every real (non-probe) encode: the probes underestimate the cost.
         let realMultiplier: Double
         /// k = 1 everywhere and no noise, so the fitted model is exact.
         let uniform: Bool
+        let rate: (@Sendable (Int) -> Double)?
+        /// The first re-encode of a chunk returns the same size as its first encode (VideoToolbox
+        /// gives byte-identical streams for some adjacent levels, e.g. 48 and 50).
+        let firstRetakeUnchanged: Bool
 
         private let lock = NSLock()
-        private var recorded: [Call] = []
-        private var written: [Int64] = []
+        private var recorded: [(call: Call, bytes: Int64)] = []
         private var spiked = false
 
-        init(frameRate: Double, totalFrames: Int, probeCalls: Int,
+        init(frameRate: Double, totalFrames: Int, probeWindows: [EncodeChunk],
              lastChunkSpike: Double = 1, cancelAtRealCall: Int? = nil,
-             realMultiplier: Double = 1, uniform: Bool = false) {
+             realMultiplier: Double = 1, uniform: Bool = false, rate: (@Sendable (Int) -> Double)? = nil,
+             firstRetakeUnchanged: Bool = false) {
+            self.firstRetakeUnchanged = firstRetakeUnchanged
             self.frameRate = frameRate
-            self.realMultiplier = realMultiplier
-            self.uniform = uniform
             self.totalFrames = totalFrames
-            self.probeCalls = probeCalls
+            self.probeWindows = Set(probeWindows)
             self.lastChunkSpike = lastChunkSpike
             self.cancelAtRealCall = cancelAtRealCall
+            self.realMultiplier = realMultiplier
+            self.uniform = uniform
+            self.rate = rate
         }
 
-        var calls: [Call] { lock.withLock { recorded } }
-        var realCalls: [Call] { Array(calls.dropFirst(probeCalls)) }
+        var calls: [Call] { lock.withLock { recorded.map(\.call) } }
+        var realCalls: [Call] { calls.filter { !probeWindows.contains($0.chunk) } }
         /// Bytes returned by each real encode, in call order.
-        var realBytes: [Int64] { lock.withLock { Array(written.dropFirst(probeCalls)) } }
+        var realBytes: [Int64] {
+            lock.withLock { recorded.filter { !probeWindows.contains($0.call.chunk) }.map(\.bytes) }
+        }
 
         func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
                     progress: @Sendable @escaping (Double) -> Void) async throws -> Int64 {
-            let (index, spike): (Int, Double) = lock.withLock {
-                recorded.append(Call(chunk: chunk, level: level))
+            let isProbe = probeWindows.contains(chunk)
+            let (realIndex, spike, earlier): (Int, Double, [Int64]) = lock.withLock {
                 var spike = 1.0
                 if chunk.isLast, !spiked, lastChunkSpike != 1 {
                     spiked = true
                     spike = lastChunkSpike
                 }
-                return (recorded.count - 1, spike)
+                let real = recorded.filter { !probeWindows.contains($0.call.chunk) }
+                return (real.count, spike, real.filter { $0.call.chunk == chunk }.map(\.bytes))
             }
             let k = !uniform && Double(chunk.startFrame) >= Double(totalFrames) * 2 / 3 ? 1.6 : 1
             let noise = uniform ? 0 : Self.noise(chunk.startFrame, level)
-            let real = index >= probeCalls ? realMultiplier : 1
+            let bytesPerSecond = rate?(level) ?? exp(0.15 * Double(level)) * k * (1 + noise)
             let seconds = Double(chunk.frameCount) / frameRate
-            let n = Int64(seconds * exp(0.15 * Double(level)) * k * (1 + noise) * spike * real)
-            lock.withLock { written.append(n) }
-            if let cancelAt = cancelAtRealCall, index - probeCalls == cancelAt {
+            var n = Int64(seconds * bytesPerSecond * spike * (isProbe ? 1 : realMultiplier))
+            if !isProbe, firstRetakeUnchanged, earlier.count == 1 { n = earlier[0] }
+            lock.withLock { recorded.append((Call(chunk: chunk, level: level), n)) }
+            if !isProbe, let cancelAt = cancelAtRealCall, realIndex == cancelAt {
                 FileManager.default.createFile(atPath: output.path, contents: Data(count: 100))
                 throw CancellationError()
             }
@@ -113,7 +125,7 @@ final class ConstantQualityEncoderTests: XCTestCase {
     }
 
     /// Flat complexity, scene cuts every 30 s: the model can't see the harder last third.
-    private func makeBudget(duration: Double, videoBytes: Double) -> EncodeBudget {
+    private func makeBudget(duration: Double, videoBytes: Double, sceneCuts: Bool = true) -> EncodeBudget {
         let bitrate = Int((videoBytes * 8 / duration).rounded())
         let curve = BitrateCurve(
             avgBitrate: bitrate,
@@ -121,7 +133,7 @@ final class ConstantQualityEncoderTests: XCTestCase {
             vbvMaxrate: bitrate * 2, vbvBufsize: bitrate * 2
         )
         let samples = (0..<Int(duration)).map { ComplexitySample(timestamp: Double($0), complexity: 0.5) }
-        let cuts = stride(from: 30.0, to: duration, by: 30).map { $0 }
+        let cuts = sceneCuts ? stride(from: 30.0, to: duration, by: 30).map { $0 } : []
         let complexity = ComplexityCurve(samples: samples, sceneChanges: cuts,
                                          avgComplexity: 0.5, peakComplexity: 0.5)
         return EncodeBudget(curve: curve, complexity: complexity)
@@ -147,13 +159,17 @@ final class ConstantQualityEncoderTests: XCTestCase {
 
     private func setUpRun(duration: Double, budgetBytes: Double? = nil, targetSizeMB: Int = 5000,
                           spike: Double = 1, cancelAt: Int? = nil,
-                          realMultiplier: Double = 1, uniform: Bool = false)
+                          realMultiplier: Double = 1, uniform: Bool = false,
+                          rate: (@Sendable (Int) -> Double)? = nil, firstRetakeUnchanged: Bool = false,
+                          sceneCuts: Bool = true)
         -> (FakeChunkRunner, TranscodeJob, EncodeBudget) {
         let fake = FakeChunkRunner(frameRate: fps, totalFrames: Int(duration * fps),
-                                   probeCalls: 2 * probeWindows(duration: duration).count,
+                                   probeWindows: probeWindows(duration: duration),
                                    lastChunkSpike: spike, cancelAtRealCall: cancelAt,
-                                   realMultiplier: realMultiplier, uniform: uniform)
-        let budget = makeBudget(duration: duration, videoBytes: budgetBytes ?? level60Bytes(duration: duration))
+                                   realMultiplier: realMultiplier, uniform: uniform, rate: rate,
+                                   firstRetakeUnchanged: firstRetakeUnchanged)
+        let budget = makeBudget(duration: duration, videoBytes: budgetBytes ?? level60Bytes(duration: duration),
+                                sceneCuts: sceneCuts)
         return (fake, makeJob(duration: duration, targetSizeMB: targetSizeMB), budget)
     }
 
@@ -213,8 +229,10 @@ final class ConstantQualityEncoderTests: XCTestCase {
         let fractions = values.map(\.fraction)
         XCTAssertEqual(fractions, fractions.sorted(), "monotonic")
         XCTAssertEqual(fractions.last ?? 0, 1, accuracy: 1e-9)
-        // After the probes, the fraction is probe frames / (probe frames + total frames).
-        let probeFrames = Double(2 * probeWindows(duration: 300).reduce(0) { $0 + $1.frameCount })
+        // Every probe round is reserved up front; after probing the fraction is
+        // all-rounds probe frames / (all-rounds probe frames + total frames).
+        let probeFrames = Double(ConstantQualityEncoder.maxProbeRounds
+            * 2 * probeWindows(duration: 300).reduce(0) { $0 + $1.frameCount })
         XCTAssertTrue(fractions.contains { abs($0 - probeFrames / (probeFrames + 300 * fps)) < 1e-9 })
     }
 
@@ -231,7 +249,8 @@ final class ConstantQualityEncoderTests: XCTestCase {
             XCTAssertGreaterThan(minimumMB, target)
         }
         XCTAssertEqual(fake.realCalls, [], "only probe windows were encoded")
-        XCTAssertEqual(fake.calls.count, 2 * probeWindows(duration: duration).count)
+        XCTAssertLessThanOrEqual(fake.calls.count,
+                                 ConstantQualityEncoder.maxProbeRounds * 2 * probeWindows(duration: duration).count)
         XCTAssertEqual(try scratchFiles(), [])
     }
 
@@ -255,6 +274,49 @@ final class ConstantQualityEncoderTests: XCTestCase {
             XCTAssertGreaterThan(minimumMB, target)
         }
         XCTAssertEqual(try scratchFiles(), [], "no chunk files and no partial output left")
+    }
+
+    /// Mirrors a real VideoToolbox run (120 s noisy HDR10, 2 chunks): the rate curve is twice as
+    /// steep at the probed levels (68/70) as where the budget lands (~52), so a model fitted at
+    /// 68/70 under-predicts the chunks by ~1.4x.
+    func testConvexRateCurveLandsWithinBudget() async throws {
+        let unit = 71_600.0
+        let rate: @Sendable (Int) -> Double = { level in
+            let d = Double(level - 60)
+            return unit * exp(level >= 60 ? 0.09 * d : 0.045 * d)
+        }
+        let duration = 120.0
+        let budgetBytes = duration * rate(52)
+        let (fake, job, budget) = setUpRun(duration: duration, budgetBytes: budgetBytes, uniform: true,
+                                           rate: rate, sceneCuts: false)
+        let bpp = (Double(budget.videoBytes) * 8 / duration) / (Double(width * height) * fps)
+        XCTAssertEqual(RatePlanner.initialProbeLevel(bitsPerPixel: bpp), 68, "precondition: probes start high")
+
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        let size = Double(try fileSize(url))
+        XCTAssertLessThanOrEqual(size, Double(budget.videoBytes) * 1.003)
+        XCTAssertGreaterThanOrEqual(size, Double(budget.videoBytes) * 0.9, "budget badly under-used")
+        let probeLevels = Set(fake.calls.filter { !fake.realCalls.contains($0) }.map(\.level))
+        XCTAssertTrue(probeLevels.contains { $0 <= 56 }, "re-probed near the planned level: \(probeLevels.sorted())")
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
+    /// A re-encode one step lower can save nothing (VideoToolbox gave byte-identical streams at
+    /// 48 and 50); the tail rounds must keep going instead of returning an over-budget stream.
+    func testTailRoundsRepeatUntilWithinBudget() async throws {
+        let (fake, job, budget) = setUpRun(duration: 600, spike: 1.6, firstRetakeUnchanged: true)
+        do {
+            let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTAssertLessThanOrEqual(Double(try fileSize(url)), Double(budget.videoBytes) * 1.003)
+            XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+        } catch TranscodeError.budgetTooSmall {
+            XCTAssertEqual(try scratchFiles(), [])
+        }
+        let chunks = ChunkPlanner.chunks(totalFrames: Int(600 * fps), frameRate: fps,
+                                         sceneChanges: budget.complexity.sceneChanges)
+        XCTAssertGreaterThan(fake.realCalls.count, chunks.count + 1, "more than one retake")
     }
 
     func testTailCorrectionReencodesLastChunks() async throws {
