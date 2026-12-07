@@ -11,7 +11,7 @@ import Foundation
 ///    A stream over that limit is never returned: if lowering can't fix it, `budgetTooSmall`.
 /// 4. Concatenates the chunks into one raw HEVC stream.
 ///
-/// A short clip is a single chunk and is probed whole, so a probe encode is the final stream:
+/// A clip of a single chunk (up to 60 s) is probed whole, so a probe encode is the final stream:
 /// it probes one level and only tries others while that one misses (`encodeWholeClip`).
 final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     static let totalPasses = 1
@@ -71,11 +71,10 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
 
         let chunks = ChunkPlanner.chunks(totalFrames: totalFrames, frameRate: fps,
                                          sceneChanges: budget.complexity.sceneChanges)
-        let sampled = ProbeSampler.windows(totalFrames: totalFrames, frameRate: fps)
-        // The probe covers the one real chunk: probe with the chunk itself (same ffmpeg arguments,
-        // so a probe output is exactly what the real encode would write).
-        let wholeClip = chunks.count == 1 && sampled.count == 1
-            && sampled[0].startFrame == chunks[0].startFrame && sampled[0].frameCount == chunks[0].frameCount
+        // One chunk: probe with the chunk itself (same ffmpeg arguments, so a probe output is
+        // exactly what the real encode would write) instead of sample windows.
+        let wholeClip = chunks.count == 1
+        let sampled = wholeClip ? [] : ProbeSampler.windows(totalFrames: totalFrames, frameRate: fps)
         let probeRoundFrames = 2 * sampled.reduce(0) { $0 + $1.frameCount }
         // Room for every probe round up front, so the fraction never goes backwards. A whole clip
         // reserves one encode per probe round; any further probe stays at 1.

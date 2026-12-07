@@ -389,6 +389,26 @@ final class ConstantQualityEncoderTests: XCTestCase {
         XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "the lower probes are deleted")
     }
 
+    /// 45 s is one chunk but longer than the probe sampler's whole-clip limit (24 s): it is still
+    /// probed with the chunk itself, never with 4 s windows, and the output is one of those encodes.
+    func testSingleChunkClipLongerThanProbeLimitIsProbedWhole() async throws {
+        let duration = 45.0
+        let (fake, job, budget) = setUpRun(duration: duration)
+        let chunks = ChunkPlanner.chunks(totalFrames: Int(duration * fps), frameRate: fps,
+                                         sceneChanges: budget.complexity.sceneChanges)
+        XCTAssertEqual(chunks.count, 1, "precondition: one chunk")
+        XCTAssertNotEqual(probeWindows(duration: duration).first?.frameCount, chunks[0].frameCount,
+                          "precondition: the sampler would use windows")
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(Set(fake.calls.map(\.chunk)), [chunks[0]], "every encode is the chunk itself")
+        XCTAssertLessThanOrEqual(fake.calls.count, ConstantQualityEncoder.maxProbeRounds)
+        let size = try fileSize(url)
+        XCTAssertTrue(fake.log.contains { $0.bytes == size }, "the output is one of the encodes")
+        XCTAssertLessThanOrEqual(Double(size), Double(budget.videoBytes) * 1.003)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
     func testWholeClipBelowFloorThrowsBudgetTooSmall() async throws {
         let (fake, job, budget, _, _) = try shortClipRun(probeOffset: 2, budgetScale: 0.05)
         do {
