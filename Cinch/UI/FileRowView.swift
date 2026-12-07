@@ -336,6 +336,7 @@ struct FileRowView: View {
         case .ffmpegFailed(let code, _, _): "转码失败（FFmpeg 退出码 \(code)）"
         case .vtInitFailed: "VideoToolbox 初始化失败"
         case .unsupportedSource(let msg): "不支持：\(msg)"
+        case .budgetTooSmall(let mb): "目标体积太小：至少需要约 \(mb) MB，或降低分辨率"
         case .cancelled: "已停止"
         case .unknown: "未知错误"
         }

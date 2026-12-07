@@ -67,7 +67,7 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
     }
 
     /// hevc_videotoolbox drops mastering display / CLL side data; write it back as SEI.
-    private static func restoreHDR10Metadata(_ hdr10: HDR10Metadata, in url: URL) throws {
+    static func restoreHDR10Metadata(_ hdr10: HDR10Metadata, in url: URL) throws {
         let patched = url.appendingPathExtension("sei")
         defer { try? FileManager.default.removeItem(at: patched) }
         try HEVCSEIInjector.inject(sei: HEVCSEIInjector.seiNAL(for: hdr10), input: url, output: patched)

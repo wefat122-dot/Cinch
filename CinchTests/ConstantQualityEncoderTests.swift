@@ -1,0 +1,257 @@
+import XCTest
+@testable import Cinch
+
+final class ConstantQualityEncoderTests: XCTestCase {
+    private var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cq-encoder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let dir { try? FileManager.default.removeItem(at: dir) }
+    }
+
+    // MARK: - Fake
+
+    /// Writes n = seconds × exp(0.15·level) × k × (1 + noise) bytes, where k is 1.6 in the last third
+    /// of the source and noise is a deterministic ±5 % per (startFrame, level).
+    private final class FakeChunkRunner: ChunkEncoding, @unchecked Sendable {
+        struct Call: Hashable { let chunk: EncodeChunk; let level: Int }
+
+        let frameRate: Double
+        let totalFrames: Int
+        /// Multiplier applied once, to the first encode of the last chunk.
+        let lastChunkSpike: Double
+        /// Real (non-probe) encode index at which to throw `CancellationError` after writing part of the output.
+        let cancelAtRealCall: Int?
+        let probeCalls: Int
+
+        private let lock = NSLock()
+        private var recorded: [Call] = []
+        private var spiked = false
+
+        init(frameRate: Double, totalFrames: Int, probeCalls: Int,
+             lastChunkSpike: Double = 1, cancelAtRealCall: Int? = nil) {
+            self.frameRate = frameRate
+            self.totalFrames = totalFrames
+            self.probeCalls = probeCalls
+            self.lastChunkSpike = lastChunkSpike
+            self.cancelAtRealCall = cancelAtRealCall
+        }
+
+        var calls: [Call] { lock.withLock { recorded } }
+        var realCalls: [Call] { Array(calls.dropFirst(probeCalls)) }
+
+        func encode(chunk: EncodeChunk, level: Int, job: TranscodeJob, output: URL,
+                    progress: @Sendable @escaping (Double) -> Void) async throws -> Int64 {
+            let (index, spike): (Int, Double) = lock.withLock {
+                recorded.append(Call(chunk: chunk, level: level))
+                var spike = 1.0
+                if chunk.isLast, !spiked, lastChunkSpike != 1 {
+                    spiked = true
+                    spike = lastChunkSpike
+                }
+                return (recorded.count - 1, spike)
+            }
+            let k = Double(chunk.startFrame) >= Double(totalFrames) * 2 / 3 ? 1.6 : 1
+            let seconds = Double(chunk.frameCount) / frameRate
+            let n = Int64(seconds * exp(0.15 * Double(level)) * k * (1 + Self.noise(chunk.startFrame, level)) * spike)
+            if let cancelAt = cancelAtRealCall, index - probeCalls == cancelAt {
+                FileManager.default.createFile(atPath: output.path, contents: Data(count: 100))
+                throw CancellationError()
+            }
+            FileManager.default.createFile(atPath: output.path, contents: Data(count: Int(n)))
+            progress(1)
+            return n
+        }
+
+        /// Deterministic value in [-0.05, 0.05].
+        static func noise(_ startFrame: Int, _ level: Int) -> Double {
+            var x = UInt64(truncatingIfNeeded: startFrame &* 1000 &+ level) &+ 0x9E37_79B9_7F4A_7C15
+            x = (x ^ (x >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            x = (x ^ (x >> 27)) &* 0x94D0_49BB_1331_11EB
+            x ^= x >> 31
+            return (Double(x % 10_001) / 10_000 - 0.5) * 0.1
+        }
+    }
+
+    // MARK: - Fixtures
+
+    private let fps = 24.0
+    private let width = 640, height = 360
+
+    private func makeJob(duration: Double, targetSizeMB: Int = 5000) -> TranscodeJob {
+        let video = VideoStream(
+            codec: "hevc", width: width, height: height, frameRate: fps, bitDepth: 10,
+            pixelFormat: "yuv420p10le", colorPrimaries: nil, colorTransfer: nil,
+            colorSpace: nil, hdr10Metadata: nil
+        )
+        // fileSize large so the source-bitrate cap never binds.
+        let metadata = MediaMetadata(
+            duration: duration, fileSize: 1 << 50, container: "matroska", video: video,
+            audioTracks: [], subtitleTracks: [], chapters: []
+        )
+        let file = MediaFile(url: URL(fileURLWithPath: "/in.mkv"), metadata: metadata, state: .ready)
+        return TranscodeJob(input: file, outputURL: dir.appendingPathComponent("out.mp4"),
+                            targetSizeMB: targetSizeMB)
+    }
+
+    /// Flat complexity, scene cuts every 30 s: the model can't see the harder last third.
+    private func makeBudget(duration: Double, videoBytes: Double) -> EncodeBudget {
+        let bitrate = Int((videoBytes * 8 / duration).rounded())
+        let curve = BitrateCurve(
+            avgBitrate: bitrate,
+            segments: [BitrateSegment(start: 0, end: duration, bitrate: bitrate)],
+            vbvMaxrate: bitrate * 2, vbvBufsize: bitrate * 2
+        )
+        let samples = (0..<Int(duration)).map { ComplexitySample(timestamp: Double($0), complexity: 0.5) }
+        let cuts = stride(from: 30.0, to: duration, by: 30).map { $0 }
+        let complexity = ComplexityCurve(samples: samples, sceneChanges: cuts,
+                                         avgComplexity: 0.5, peakComplexity: 0.5)
+        return EncodeBudget(curve: curve, complexity: complexity)
+    }
+
+    /// Budget for which a uniform level-60 encode of the fake fits exactly.
+    private func level60Bytes(duration: Double) -> Double {
+        duration * exp(0.15 * 60) * (2.0 / 3 + 1.6 / 3)
+    }
+
+    private func probeWindows(duration: Double) -> [EncodeChunk] {
+        ProbeSampler.windows(totalFrames: Int(duration * fps), frameRate: fps)
+    }
+
+    private func fileSize(_ url: URL) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func scratchFiles() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("cinch-") }
+    }
+
+    private func setUpRun(duration: Double, budgetBytes: Double? = nil, targetSizeMB: Int = 5000,
+                          spike: Double = 1, cancelAt: Int? = nil)
+        -> (FakeChunkRunner, TranscodeJob, EncodeBudget) {
+        let fake = FakeChunkRunner(frameRate: fps, totalFrames: Int(duration * fps),
+                                   probeCalls: 2 * probeWindows(duration: duration).count,
+                                   lastChunkSpike: spike, cancelAtRealCall: cancelAt)
+        let budget = makeBudget(duration: duration, videoBytes: budgetBytes ?? level60Bytes(duration: duration))
+        return (fake, makeJob(duration: duration, targetSizeMB: targetSizeMB), budget)
+    }
+
+    // MARK: - Tests
+
+    func testClosedLoopLandsWithinBudget() async throws {
+        let (fake, job, budget) = setUpRun(duration: 1800)
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        XCTAssertEqual(url, dir.appendingPathComponent("cinch-\(job.id.uuidString).hevc"))
+        let size = try fileSize(url)
+        XCTAssertLessThanOrEqual(Double(size), Double(budget.videoBytes) * 1.003)
+        XCTAssertGreaterThanOrEqual(Double(size), Double(budget.videoBytes) * 0.97)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent], "only the concatenated output remains")
+    }
+
+    func testAdjacentChunksDifferByAtMostOneStep() async throws {
+        let (fake, job, budget) = setUpRun(duration: 1800)
+        _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        // The closed-loop pass, in source order (the one-off tail retake comes after it).
+        let chunks = ChunkPlanner.chunks(totalFrames: Int(1800 * fps), frameRate: fps,
+                                         sceneChanges: budget.complexity.sceneChanges)
+        let firstPass = fake.realCalls.prefix(chunks.count)
+        XCTAssertEqual(firstPass.map(\.chunk), chunks)
+        let levels = firstPass.map(\.level)
+        XCTAssertGreaterThan(levels.count, 30)
+        for (a, b) in zip(levels, levels.dropFirst()) {
+            XCTAssertLessThanOrEqual(abs(a - b), RatePlanner.step, "\(levels)")
+        }
+    }
+
+    func testProbesRunFirstAtTwoLevels() async throws {
+        let (fake, job, budget) = setUpRun(duration: 1800)
+        _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        let windows = probeWindows(duration: 1800)
+        let bpp = (Double(budget.videoBytes) * 8 / 1800) / (Double(width * height) * fps)
+        let q0 = RatePlanner.initialProbeLevel(bitsPerPixel: bpp)
+        let expected = windows.flatMap { [FakeChunkRunner.Call(chunk: $0, level: q0),
+                                          FakeChunkRunner.Call(chunk: $0, level: q0 + 2)] }
+        XCTAssertEqual(Array(fake.calls.prefix(expected.count)), expected)
+        XCTAssertEqual(fake.realCalls.first?.chunk.startFrame, 0)
+    }
+
+    func testProgressCountsProbesAndChunks() async throws {
+        let (fake, job, budget) = setUpRun(duration: 300)
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [EncodeProgress] = []
+        }
+        let box = Box()
+        _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { p in box.lock.withLock { box.values.append(p) } }
+        let values = box.lock.withLock { box.values }
+        XCTAssertTrue(values.allSatisfy { $0.pass == 1 })
+        let fractions = values.map(\.fraction)
+        XCTAssertEqual(fractions, fractions.sorted(), "monotonic")
+        XCTAssertEqual(fractions.last ?? 0, 1, accuracy: 1e-9)
+        // After the probes, the fraction is probe frames / (probe frames + total frames).
+        let probeFrames = Double(2 * probeWindows(duration: 300).reduce(0) { $0 + $1.frameCount })
+        XCTAssertTrue(fractions.contains { abs($0 - probeFrames / (probeFrames + 300 * fps)) < 1e-9 })
+    }
+
+    func testInfeasibleBudgetThrowsBeforeEncoding() async throws {
+        let duration = 600.0
+        let level46 = duration * exp(0.15 * 46) * 1.2
+        let target = 10
+        let (fake, job, budget) = setUpRun(duration: duration, budgetBytes: level46 / 20, targetSizeMB: target)
+        do {
+            _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTFail("expected budgetTooSmall")
+        } catch TranscodeError.budgetTooSmall(let minimumMB) {
+            XCTAssertGreaterThan(minimumMB, target)
+        }
+        XCTAssertEqual(fake.realCalls, [], "only probe windows were encoded")
+        XCTAssertEqual(fake.calls.count, 2 * probeWindows(duration: duration).count)
+        XCTAssertEqual(try scratchFiles(), [])
+    }
+
+    func testTailCorrectionReencodesLastChunks() async throws {
+        let (fake, job, budget) = setUpRun(duration: 600, spike: 1.3)
+        let url = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+            .encode(job: job, budget: budget) { _ in }
+        let lastCalls = fake.realCalls.filter(\.chunk.isLast)
+        XCTAssertEqual(lastCalls.count, 2, "last chunk encoded, then re-encoded")
+        if lastCalls.count == 2 { XCTAssertLessThan(lastCalls[1].level, lastCalls[0].level) }
+        XCTAssertLessThanOrEqual(Double(try fileSize(url)), Double(budget.videoBytes) * 1.003)
+        XCTAssertEqual(try scratchFiles(), [url.lastPathComponent])
+    }
+
+    func testTempFilesRemovedOnCancel() async throws {
+        let (fake, job, budget) = setUpRun(duration: 600, cancelAt: 3)
+        do {
+            _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTFail("expected cancellation")
+        } catch is CancellationError {
+        }
+        XCTAssertEqual(fake.realCalls.count, 4)
+        XCTAssertEqual(try scratchFiles(), [])
+    }
+
+    func testZeroDurationIsRejected() async throws {
+        let (fake, _, budget) = setUpRun(duration: 600)
+        let job = makeJob(duration: 0)
+        do {
+            _ = try await ConstantQualityEncoder(runner: fake, tempDirectory: dir)
+                .encode(job: job, budget: budget) { _ in }
+            XCTFail("expected unsupportedSource")
+        } catch TranscodeError.unsupportedSource {
+        }
+        XCTAssertEqual(fake.calls, [])
+    }
+}

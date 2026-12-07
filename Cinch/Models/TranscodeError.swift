@@ -5,6 +5,8 @@ enum TranscodeError: Error, Hashable, Sendable {
     case ffmpegFailed(code: Int32, stderr: String, logURL: URL?)
     case vtInitFailed
     case unsupportedSource(String)
+    /// The budget can't hold the video even at the lowest quality level.
+    case budgetTooSmall(minimumMB: Int)
     case cancelled
     case unknown
 
