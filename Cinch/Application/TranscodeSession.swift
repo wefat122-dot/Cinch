@@ -93,6 +93,7 @@ protocol ComplexityScanning: Sendable {
     func scan(
         url: URL,
         duration: TimeInterval,
+        video: VideoStream?,
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws -> ComplexityCurve
 }
@@ -101,10 +102,11 @@ struct FFmpegComplexityScanner: ComplexityScanning {
     func scan(
         url: URL,
         duration: TimeInterval,
+        video: VideoStream?,
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws -> ComplexityCurve {
         try await PreAnalyzer.scan(
-            url: url, duration: duration,
+            url: url, duration: duration, video: video,
             onProgress: { fraction, fps, time in onProgress(fraction, fps, time) }
         )
     }
@@ -234,7 +236,7 @@ struct TranscodeSession: Sendable {
         try Task.checkCancellation()
         onProgress(.init(stage: .analyzing, fraction: 0, fps: nil, timeCode: nil))
         let complexity = try await scanner.scan(
-            url: job.input.url, duration: metadata.duration
+            url: job.input.url, duration: metadata.duration, video: metadata.video
         ) { fraction, fps, time in
             onProgress(.init(stage: .analyzing, fraction: fraction, fps: fps, timeCode: time))
         }

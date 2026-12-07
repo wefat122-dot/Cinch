@@ -129,7 +129,7 @@ private struct NoopMuxer: MuxerInvoking {
 
 private struct NoopScanner: ComplexityScanning {
     func scan(
-        url: URL, duration: TimeInterval,
+        url: URL, duration: TimeInterval, video: VideoStream?,
         onProgress: @Sendable @escaping (Double, Double?, String?) -> Void
     ) async throws -> ComplexityCurve { .empty }
 }

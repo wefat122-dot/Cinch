@@ -77,9 +77,35 @@ enum PreAnalyzer {
         )
     }
 
+    /// ffmpeg arguments for the analysis pass. The hardware variant decodes and downscales on
+    /// the VideoToolbox engine; it needs the stream's size to compute the scaled height, so
+    /// without `video` it falls back to the software arguments.
+    static func scanArguments(url: URL, video: VideoStream?, hardware: Bool) -> [String] {
+        let tail = "scdet,signalstats,entropy,metadata=mode=print:file=-"
+        guard hardware, let video, video.width > 0, video.height > 0 else {
+            return [
+                "-nostdin", "-hide_banner", "-i", url.path, "-map", "0:v:0",
+                "-vf", "setpts=PTS-STARTPTS,fps=4,scale=640:-2,format=yuv420p,\(tail)",
+                "-an", "-sn", "-f", "null", "-"
+            ]
+        }
+        let height = Int((640.0 * Double(video.height) / Double(video.width) / 2).rounded()) * 2
+        let downloadFormat = video.bitDepth > 8 ? "p010le" : "nv12"
+        return [
+            "-nostdin", "-hide_banner", "-hwaccel", "videotoolbox",
+            "-hwaccel_output_format", "videotoolbox_vld",
+            "-i", url.path, "-map", "0:v:0",
+            "-vf", "setpts=PTS-STARTPTS,scale_vt=w=640:h=\(max(2, height)),hwdownload,format=\(downloadFormat),fps=4,format=yuv420p,\(tail)",
+            "-an", "-sn", "-f", "null", "-"
+        ]
+    }
+
+    /// Scans with hardware decoding first; if ffmpeg fails (unsupported codec, no engine),
+    /// retries once with the software arguments.
     static func scan(
         url: URL,
         duration: TimeInterval,
+        video: VideoStream? = nil,
         sceneThreshold: Double = 0.2,
         ffmpegURL: URL? = nil,
         onProgress: (@Sendable (Double, Double?, String?) -> Void)? = nil
@@ -91,23 +117,32 @@ enum PreAnalyzer {
         let log = try FileHandle(forWritingTo: logURL)
         defer { try? log.close() }
 
-        let args = [
-            "-nostdin", "-hide_banner", "-i", url.path, "-map", "0:v:0",
-            "-vf", "setpts=PTS-STARTPTS,fps=4,scale=640:-2,format=yuv420p,scdet,signalstats,entropy,metadata=mode=print:file=-",
-            "-an", "-sn", "-f", "null", "-"
-        ]
-        let parser = FFmpegProgressParser(totalDuration: duration)
-        try await FFmpegProcess.run(
-            arguments: args,
-            ffmpegURL: ffmpegURL,
-            standardOutput: log,
-            onStderrChunk: { chunk in
-                parser.append(chunk)
-                onProgress?(parser.fractionComplete, parser.fps, parser.timeCode)
+        func run(hardware: Bool) async throws {
+            let parser = FFmpegProgressParser(totalDuration: duration)
+            try await FFmpegProcess.run(
+                arguments: scanArguments(url: url, video: video, hardware: hardware),
+                ffmpegURL: ffmpegURL,
+                standardOutput: log,
+                onStderrChunk: { chunk in
+                    parser.append(chunk)
+                    onProgress?(parser.fractionComplete, parser.fps, parser.timeCode)
+                }
+            )
+        }
+
+        if video == nil {
+            try await run(hardware: false)
+        } else {
+            do {
+                try await run(hardware: true)
+            } catch TranscodeError.ffmpegFailed {
+                try log.truncate(atOffset: 0)
+                try log.seek(toOffset: 0)
+                try await run(hardware: false)
             }
-        )
-        return try parseMetadataLog(
-            String(contentsOf: logURL, encoding: .utf8),
+        }
+        return parseMetadataLog(
+            try String(contentsOf: logURL, encoding: .utf8),
             duration: duration,
             sceneThreshold: sceneThreshold
         )
