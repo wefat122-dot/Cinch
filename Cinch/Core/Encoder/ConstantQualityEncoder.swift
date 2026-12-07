@@ -10,6 +10,9 @@ import Foundation
 /// 3. While the result overshoots by more than 0.3 %, re-encodes the last chunks one step lower.
 ///    A stream over that limit is never returned: if lowering can't fix it, `budgetTooSmall`.
 /// 4. Concatenates the chunks into one raw HEVC stream.
+///
+/// A short clip is probed whole and is a single chunk: its probe encodes are kept, and the one
+/// at the planned level becomes the chunk instead of encoding the clip again.
 final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     static let totalPasses = 1
     /// Video may exceed the budget by this much at most.
@@ -66,7 +69,14 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         let scratch = ScratchFiles()
         defer { scratch.removeAll() }
 
-        let windows = ProbeSampler.windows(totalFrames: totalFrames, frameRate: fps)
+        let chunks = ChunkPlanner.chunks(totalFrames: totalFrames, frameRate: fps,
+                                         sceneChanges: budget.complexity.sceneChanges)
+        let sampled = ProbeSampler.windows(totalFrames: totalFrames, frameRate: fps)
+        // The probe covers the one real chunk: probe with the chunk itself (same ffmpeg arguments,
+        // so a probe output is exactly what the real encode would write) and keep the outputs.
+        let wholeClip = chunks.count == 1 && sampled.count == 1
+            && sampled[0].startFrame == chunks[0].startFrame && sampled[0].frameCount == chunks[0].frameCount
+        let windows = wholeClip ? chunks : sampled
         let probeRoundFrames = 2 * windows.reduce(0) { $0 + $1.frameCount }
         // Room for every probe round up front, so the fraction never goes backwards.
         let totalWork = Double(Self.maxProbeRounds * probeRoundFrames + totalFrames)
@@ -76,8 +86,6 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
 
         do {
             let video = metadata.video
-            let chunks = ChunkPlanner.chunks(totalFrames: totalFrames, frameRate: fps,
-                                             sceneChanges: budget.complexity.sceneChanges)
             let inputs = chunks.map {
                 ChunkPlanInput(seconds: Double($0.frameCount) / fps,
                                complexity: ChunkPlanner.complexity(of: $0, frameRate: fps, curve: budget.complexity))
@@ -94,9 +102,9 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
             let bitsPerPixel = (Double(budget.videoBytes) * 8 / duration)
                 / (Double(video.width) * Double(video.height) * fps)
             var probeLevel = RatePlanner.initialProbeLevel(bitsPerPixel: bitsPerPixel)
-            var model = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
-                                        curve: budget.complexity, scratch: scratch,
-                                        report: { report($0, nil) })
+            var (model, kept) = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
+                                                curve: budget.complexity, scratch: scratch, keep: wholeClip,
+                                                report: { report($0, nil) })
             for round in 1..<Self.maxProbeRounds {
                 let planned = Self.plannedLevel(RatePlanner.plan(
                     chunks: inputs, budget: budget.videoBytes, model: model, maxBytesPerSecond: maxBytesPerSecond
@@ -106,9 +114,11 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 guard next < probeLevel - RatePlanner.step || next > probeLevel + 2 * RatePlanner.step else { break }
                 probeLevel = next
                 let base = Double(round * probeRoundFrames)
-                model = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
-                                        curve: budget.complexity, scratch: scratch,
-                                        report: { report(base + $0, nil) })
+                let result = try await probe(windows: windows, level: probeLevel, job: job, fps: fps,
+                                             curve: budget.complexity, scratch: scratch, keep: wholeClip,
+                                             report: { report(base + $0, nil) })
+                model = result.model
+                kept.merge(result.kept) { $1 }
             }
             var framesDone = Self.maxProbeRounds * probeRoundFrames
             report(Double(framesDone), nil)
@@ -132,11 +142,18 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                     level = RatePlanner.minLevel
                 }
 
-                let url = scratch.add(chunkURL(job: job, name: "chunk-\(index)"))
-                let base = Double(framesDone), frames = Double(chunk.frameCount), usedBefore = used
-                let bytes = try await runner.encode(chunk: chunk, level: level, job: job, output: url) { fraction in
-                    report(base + fraction * frames, usedBefore)
+                let url: URL, bytes: Int64
+                if let probed = kept[level] {
+                    (url, bytes) = probed
+                } else {
+                    url = scratch.add(chunkURL(job: job, name: "chunk-\(index)"))
+                    let base = Double(framesDone), frames = Double(chunk.frameCount), usedBefore = used
+                    bytes = try await runner.encode(chunk: chunk, level: level, job: job, output: url) { fraction in
+                        report(base + fraction * frames, usedBefore)
+                    }
                 }
+                for (_, other) in kept where other.url != url { scratch.remove(other.url) }
+                kept = [:]
                 let predicted = inputs[index].seconds
                     * model.bytesPerSecond(level: level, complexity: inputs[index].complexity)
                 encoded.append(EncodedChunk(url: url, level: level, bytes: bytes, predictedBytes: predicted))
@@ -194,11 +211,13 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
     }
 
     /// Encodes every window at `level` and `level + step`; fits the model from the results.
+    /// With `keep`, the outputs stay on disk (still owned by `scratch`) and are returned by level.
     private func probe(
         windows: [EncodeChunk], level: Int, job: TranscodeJob, fps: Double, curve: ComplexityCurve,
-        scratch: ScratchFiles, report: @Sendable @escaping (Double) -> Void
-    ) async throws -> RateModel {
+        scratch: ScratchFiles, keep: Bool, report: @Sendable @escaping (Double) -> Void
+    ) async throws -> (model: RateModel, kept: [Int: (url: URL, bytes: Int64)]) {
         var observations: [ProbeObservation] = []
+        var kept: [Int: (url: URL, bytes: Int64)] = [:]
         var framesDone = 0
         for (index, window) in windows.enumerated() {
             let seconds = Double(window.frameCount) / fps
@@ -210,7 +229,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
                 let bytes = try await runner.encode(chunk: window, level: probeLevel, job: job, output: url) {
                     report(base + $0 * frames)
                 }
-                scratch.remove(url)
+                if keep { kept[probeLevel] = (url, bytes) } else { scratch.remove(url) }
                 framesDone += window.frameCount
                 report(Double(framesDone))
                 // A zero sample would make the log-linear fit NaN.
@@ -223,7 +242,7 @@ final class ConstantQualityEncoder: Encoder, @unchecked Sendable {
         guard let model = RateModel.fit(observations) else {
             throw TranscodeError.unsupportedSource("试编失败")
         }
-        return model
+        return (model, kept)
     }
 
     /// Duration-weighted mean of the planned levels, on the even grid; the floor when infeasible.
