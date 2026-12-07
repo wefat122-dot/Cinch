@@ -46,11 +46,12 @@ final class SizeCorrectionTests: XCTestCase {
         XCTAssertEqual(b.scaled(by: 0.5).complexity, .empty)
     }
 
+    /// 1 MB of video over 20 s.
     private let curve = BitrateCurve(
-        avgBitrate: 10_000_000,
-        segments: [BitrateSegment(start: 0, end: 10, bitrate: 8_000_000),
-                   BitrateSegment(start: 10, end: 20, bitrate: 12_000_000)],
-        vbvMaxrate: 18_000_000, vbvBufsize: 36_000_000
+        avgBitrate: 400_000,
+        segments: [BitrateSegment(start: 0, end: 10, bitrate: 320_000),
+                   BitrateSegment(start: 10, end: 20, bitrate: 480_000)],
+        vbvMaxrate: 720_000, vbvBufsize: 1_440_000
     )
 
     func testWithinToleranceNeedsNoRetry() {
@@ -62,9 +63,25 @@ final class SizeCorrectionTests: XCTestCase {
         // 1.1 MB out, 1.0 MB of it video → tracks 100 KB; target 1 MB → video ≤ 885 KB.
         let fixed = try XCTUnwrap(TranscodeSession.correctedCurve(
             curve, outputBytes: 1_100_000, videoBytes: 1_000_000, targetBytes: 1_000_000))
-        XCTAssertEqual(Double(fixed.avgBitrate), 8_850_000, accuracy: 1)
-        XCTAssertEqual(Double(fixed.segments[1].bitrate), 12_000_000 * 0.885, accuracy: 1)
+        XCTAssertEqual(Double(fixed.avgBitrate), 400_000 * 0.885, accuracy: 1)
+        XCTAssertEqual(Double(fixed.segments[1].bitrate), 480_000 * 0.885, accuracy: 1)
         XCTAssertLessThan(fixed.vbvMaxrate, curve.vbvMaxrate)
+    }
+
+    /// The encoder left 12 % of its budget unused, so scaling the budget by allowed / actual would
+    /// still allow more than fits: the factor is relative to the budget.
+    func testOvershootUnderUsedBudgetScalesFromBudget() throws {
+        // 1.1 MB out, 880 KB video → tracks 220 KB; video ≤ 985 KB − 220 KB = 765 KB.
+        let factor = try XCTUnwrap(TranscodeSession.correctionFactor(
+            outputBytes: 1_100_000, videoBytes: 880_000, budgetBytes: 1_000_000, targetBytes: 1_000_000))
+        XCTAssertEqual(factor * 1_000_000, 765_000, accuracy: 1)
+    }
+
+    /// Over budget: scaling the actual bytes is the tighter bound.
+    func testOvershootOverBudgetScalesFromActual() throws {
+        let factor = try XCTUnwrap(TranscodeSession.correctionFactor(
+            outputBytes: 1_300_000, videoBytes: 1_200_000, budgetBytes: 1_000_000, targetBytes: 1_000_000))
+        XCTAssertEqual(factor, 885_000.0 / 1_200_000, accuracy: 1e-9)
     }
 
     func testNoRetryWhenTracksAloneExceedTarget() {

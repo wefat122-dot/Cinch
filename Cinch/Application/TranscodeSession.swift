@@ -279,7 +279,8 @@ struct TranscodeSession: Sendable {
             scratch.remove(encoded)
             guard attempt == 1,
                   let factor = Self.correctionFactor(
-                    outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes
+                    outputBytes: outputBytes, videoBytes: videoBytes, budgetBytes: budget.videoBytes,
+                    targetBytes: targetBytes
                   )
             else { return }
             budget = budget.scaled(by: factor)
@@ -311,13 +312,15 @@ struct TranscodeSession: Sendable {
     static func correctedCurve(
         _ curve: BitrateCurve, outputBytes: Int64, videoBytes: Int64, targetBytes: Int64
     ) -> BitrateCurve? {
-        correctionFactor(outputBytes: outputBytes, videoBytes: videoBytes, targetBytes: targetBytes)
+        correctionFactor(outputBytes: outputBytes, videoBytes: videoBytes,
+                         budgetBytes: curve.totalVideoBits / 8, targetBytes: targetBytes)
             .map { curve.scaled(by: $0) }
     }
 
-    /// The factor to scale the video budget by, or `nil` when no correction is needed or possible.
+    /// The factor to scale the video budget (`budgetBytes`) by, or `nil` when no correction is
+    /// needed or possible.
     static func correctionFactor(
-        outputBytes: Int64, videoBytes: Int64, targetBytes: Int64
+        outputBytes: Int64, videoBytes: Int64, budgetBytes: Int64, targetBytes: Int64
     ) -> Double? {
         guard outputBytes > 0, videoBytes > 0,
               Double(outputBytes) > Double(targetBytes) * sizeTolerance else { return nil }
@@ -325,7 +328,9 @@ struct TranscodeSession: Sendable {
         // Aim 1.5 % under the target: rate control lands within ~1 % either way.
         let allowedVideo = Double(targetBytes) * 0.985 - Double(otherBytes)
         guard allowedVideo > 0 else { return nil }
-        let factor = allowedVideo / Double(videoBytes)
+        // The encoder may have used less than its budget (constant quality leaves room), so the
+        // budget is the base unless the video ran over it.
+        let factor = allowedVideo / Double(max(videoBytes, budgetBytes))
         guard factor < 1 else { return nil }
         return factor
     }
