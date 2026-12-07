@@ -16,11 +16,15 @@ enum VideoFilterBuilder {
     /// 10-bit input preserves HDR10 through burn-in; 8-bit input passes through
     /// its native format. The outer `format=` keeps libx265 from downgrading to
     /// yuv420p when the `subtitles` filter chooses.
+    ///
+    /// `timeOffset` is the input `-ss` of a chunk encode: ffmpeg restarts timestamps at 0 after the seek,
+    /// so `subtitles` is wrapped in `setpts` shifts that put it back on source time.
     static func filterChain(
         subtitlePlan: SubtitlePlan,
         scaleFilter: String?,
         pixelFormat: String? = nil,
-        video: VideoStream? = nil
+        video: VideoStream? = nil,
+        timeOffset: TimeInterval = 0
     ) -> VideoFilterChain? {
         var parts: [String] = []
         var temps: [URL] = []
@@ -36,7 +40,14 @@ enum VideoFilterBuilder {
                 let style = BurnInSubtitleStyle.forceStyle(for: video, scriptHeight: height)
                 filter += ":force_style=\(escape(style))"
             }
-            parts.append(filter)
+            if timeOffset > 0 {
+                let offset = String(format: "%.6f", timeOffset)
+                parts.append("setpts=PTS+\(offset)/TB")
+                parts.append(filter)
+                parts.append("setpts=PTS-\(offset)/TB")
+            } else {
+                parts.append(filter)
+            }
         }
         if let scaleFilter {
             parts.append(scaleFilter)

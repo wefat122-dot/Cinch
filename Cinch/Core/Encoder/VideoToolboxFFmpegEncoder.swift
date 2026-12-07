@@ -100,19 +100,20 @@ final class VideoToolboxFFmpegEncoder: Encoder, @unchecked Sendable {
         if let rate = video?.frameRate, rate.isFinite, rate > 0 {
             args.append(contentsOf: ["-fps_mode", "cfr", "-r", String(rate)])
         }
-        if video?.colorPrimaries != nil {
-            args.append(contentsOf: ["-color_primaries", video!.colorPrimaries ?? "bt2020"])
-        }
-        if video?.colorTransfer != nil {
-            args.append(contentsOf: ["-color_trc", video!.colorTransfer ?? "smpte2084"])
-        }
-        if video?.colorSpace != nil {
-            args.append(contentsOf: ["-colorspace", video!.colorSpace ?? "bt2020nc"])
-        }
+        args.append(contentsOf: colorArguments(video: video))
         if let filterString {
             args.append(contentsOf: ["-vf", filterString])
         }
         args.append(contentsOf: ["-an", "-sn", "-f", "hevc", outputURL.path])
+        return args
+    }
+
+    /// Colour tags for the raw stream; the encoder doesn't copy them from the source on its own.
+    static func colorArguments(video: VideoStream?) -> [String] {
+        var args: [String] = []
+        if let primaries = video?.colorPrimaries { args += ["-color_primaries", primaries] }
+        if let transfer = video?.colorTransfer { args += ["-color_trc", transfer] }
+        if let space = video?.colorSpace { args += ["-colorspace", space] }
         return args
     }
 }
