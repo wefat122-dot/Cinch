@@ -127,8 +127,34 @@ final class ScratchSweeperTests: XCTestCase {
         }
         FileManager.default.createFile(atPath: subs.appendingPathComponent("x.srt").path, contents: Data())
 
-        XCTAssertEqual(ScratchSweeper.sweep(tempDirectory: temp, cachesDirectory: caches), 3)
+        XCTAssertEqual(ScratchSweeper.sweep(tempDirectory: temp, cachesDirectory: caches,
+                                            anotherInstanceRunning: false), 3)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temp.path), ["other.txt"])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: subs.path), [])
+    }
+
+    /// A second Cinch (another copy, or the test host) must not delete the files of a job the
+    /// first one is still running.
+    func testLeavesFilesAloneWhileAnotherInstanceRuns() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sweep-\(UUID().uuidString)")
+        let temp = root.appendingPathComponent("tmp")
+        let subs = root.appendingPathComponent("caches/Cinch/subs")
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        FileManager.default.createFile(atPath: temp.appendingPathComponent("cinch-a.hevc").path, contents: Data())
+        FileManager.default.createFile(atPath: subs.appendingPathComponent("x.srt").path, contents: Data())
+
+        XCTAssertEqual(ScratchSweeper.sweep(tempDirectory: temp,
+                                            cachesDirectory: root.appendingPathComponent("caches"),
+                                            anotherInstanceRunning: true), 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temp.path), ["cinch-a.hevc"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: subs.path), ["x.srt"])
+    }
+
+    func testDetectsOtherRunningProcesses() {
+        // Finder always runs in a login session; this test host is the only Cinch.
+        XCTAssertTrue(ScratchSweeper.anotherInstanceIsRunning(bundleIdentifier: "com.apple.finder"))
+        XCTAssertFalse(ScratchSweeper.anotherInstanceIsRunning(bundleIdentifier: "com.wefat122.no-such-app"))
     }
 }
