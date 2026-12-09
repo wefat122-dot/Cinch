@@ -28,7 +28,7 @@ enum Probe {
             codec: v.codec, width: v.width, height: v.height, frameRate: v.frameRate,
             bitDepth: v.bitDepth, pixelFormat: v.pixelFormat,
             colorPrimaries: v.colorPrimaries, colorTransfer: v.colorTransfer, colorSpace: v.colorSpace,
-            hdr10Metadata: hdr10
+            hdr10Metadata: hdr10, leadIn: v.leadIn
         )
         return MediaMetadata(
             duration: metadata.duration, fileSize: metadata.fileSize, container: metadata.container,
@@ -44,6 +44,13 @@ enum Probe {
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Double(text), value.isFinite else { return 0 }
         return max(0, value)
+    }
+
+    /// Video start minus file start, never negative; 0 when either is unknown.
+    static func leadIn(videoStart: String?, fileStart: String?) -> TimeInterval {
+        guard let video = videoStart.flatMap(Double.init), let file = fileStart.flatMap(Double.init),
+              video.isFinite, file.isFinite else { return 0 }
+        return max(0, video - file)
     }
 
     static func parseFirstFrameHDR10(_ data: Data) -> HDR10Metadata? {
@@ -102,7 +109,8 @@ enum Probe {
             colorPrimaries: videoRaw.color_primaries,
             colorTransfer: videoRaw.color_transfer,
             colorSpace: videoRaw.color_space,
-            hdr10Metadata: Self.extractHDR10(from: videoRaw.side_data_list)
+            hdr10Metadata: Self.extractHDR10(from: videoRaw.side_data_list),
+            leadIn: Self.leadIn(videoStart: videoRaw.start_time, fileStart: raw.format.start_time)
         )
 
         let audioTracks = raw.streams
@@ -280,6 +288,7 @@ private struct FFprobeStream: Decodable {
     let color_primaries: String?
     let color_transfer: String?
     let color_space: String?
+    let start_time: String?
 
     let channels: Int?
     let channel_layout: String?
@@ -319,6 +328,7 @@ struct FFprobeSideData: Decodable {
 
 private struct FFprobeFormat: Decodable {
     let duration: String?
+    let start_time: String?
     let size: String?
     let format_name: String?
     let bit_rate: String?

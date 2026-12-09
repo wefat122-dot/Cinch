@@ -31,16 +31,20 @@ final class ChunkedEncodeIntegrationTests: XCTestCase {
 
     /// `audio`: an AC-3 track, which starts 5 ms before the video (encoder priming), so the
     /// file starts before the video does.
+    /// `videoDelay`: the video input is shifted later by that much (with an AAC track that starts
+    /// early), so the file starts well before the first frame.
     private func makeSource(rate: String = "24000/1001", setpts: String? = nil, extra: [String] = [],
-                            audio: Bool = false) async throws -> MediaFile {
+                            audio: Bool = false, videoDelay: Double? = nil) async throws -> MediaFile {
         let url = workDir.appendingPathComponent("source.mkv")
         var lavfi = "testsrc2=size=1280x720:rate=\(rate)"
         if let setpts { lavfi += ",setpts='\(setpts)'" }
-        let audioArgs = audio
-            ? ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a", "-c:a", "ac3"]
+        let audioCodec = videoDelay == nil ? "ac3" : "aac"
+        let audioArgs = audio || videoDelay != nil
+            ? ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a", "-c:a", audioCodec]
             : []
+        let delayArgs = videoDelay.map { ["-itsoffset", String($0)] } ?? []
         try await FFmpegProcess.run(arguments: [
-            "-v", "error", "-y", "-f", "lavfi", "-i", lavfi] + audioArgs + ["-t", "40"] + extra + [
+            "-v", "error", "-y"] + delayArgs + ["-f", "lavfi", "-i", lavfi] + audioArgs + ["-t", "40"] + extra + [
             "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
             "-x265-params", "log-level=error:keyint=96", url.path
         ])
@@ -166,6 +170,20 @@ final class ChunkedEncodeIntegrationTests: XCTestCase {
         let file = try await makeSource(rate: "24", audio: true)
         XCTAssertEqual(file.metadata?.audioTracks.count, 1, "precondition: has audio")
         try await assertFrameIdentical(file: file)
+    }
+
+    /// The first frame comes ~2.5 frames after the file starts: a single run leads with copies of
+    /// it, so output slots and source frames differ by those copies, and a seek computed from slots
+    /// lands on a frame edge (one frame repeated at every boundary).
+    func testChunkedMatchesSingleRunWhenVideoStartsLate() async throws {
+        let file = try await makeSource(videoDelay: 0.0625)
+        let leadIn = try XCTUnwrap(file.metadata?.video.leadIn)
+        XCTAssertGreaterThan(leadIn, 0.5 / 24, "precondition: video starts more than half a frame late")
+        try await assertFrameIdentical(file: file)
+    }
+
+    func testBurnInWhenVideoStartsLate() async throws {
+        try await assertFrameIdentical(file: try await makeSource(videoDelay: 0.0625), subtitle: try makeSRT())
     }
 
     func testBurnInAcrossChunkBoundary() async throws {

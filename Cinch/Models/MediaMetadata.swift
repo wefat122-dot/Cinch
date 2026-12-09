@@ -21,6 +21,9 @@ struct VideoStream: Hashable, Sendable {
     let colorTransfer: String?
     let colorSpace: String?
     let hdr10Metadata: HDR10Metadata?
+    /// Seconds from the file's start (its earliest stream) to the video's first frame; 0 when the
+    /// video starts the file. ffmpeg measures input timestamps, and `-ss`, from the file's start.
+    var leadIn: TimeInterval = 0
 }
 
 struct Chapter: Hashable, Sendable {

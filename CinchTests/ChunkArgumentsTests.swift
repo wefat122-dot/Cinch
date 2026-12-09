@@ -2,12 +2,12 @@ import XCTest
 @testable import Cinch
 
 final class ChunkArgumentsTests: XCTestCase {
-    private func job(fps: Double, hdr: Bool = false) -> TranscodeJob {
+    private func job(fps: Double, hdr: Bool = false, leadIn: TimeInterval = 0) -> TranscodeJob {
         let video = VideoStream(
             codec: "hevc", width: 3840, height: 2160, frameRate: fps, bitDepth: 10,
             pixelFormat: "yuv420p10le",
             colorPrimaries: hdr ? "bt2020" : nil, colorTransfer: hdr ? "smpte2084" : nil,
-            colorSpace: hdr ? "bt2020nc" : nil, hdr10Metadata: nil
+            colorSpace: hdr ? "bt2020nc" : nil, hdr10Metadata: nil, leadIn: leadIn
         )
         let metadata = MediaMetadata(
             duration: 100, fileSize: 1, container: "matroska", video: video,
@@ -71,6 +71,41 @@ final class ChunkArgumentsTests: XCTestCase {
         XCTAssertEqual(value("-color_primaries", in: args), "bt2020")
         XCTAssertEqual(value("-color_trc", in: args), "smpte2084")
         XCTAssertEqual(value("-colorspace", in: args), "bt2020nc")
+    }
+
+    func testParseDupCount() {
+        let stats = "frame=    1 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.04 bitrate=N/A dup=2 drop=0 speed=19.8x"
+        XCTAssertEqual(FFmpegChunkEncoder.parseDupCount(stats), 2)
+        XCTAssertEqual(FFmpegChunkEncoder.parseDupCount("frame=    1 fps=0.0 time=00:00:00.04 speed=0.5x"), 0)
+        XCTAssertEqual(FFmpegChunkEncoder.parseDupCount("dup=1 drop=0\rframe=1 dup=3 drop=0"), 3, "last report wins")
+    }
+
+    func testLeadInProbeArguments() {
+        let args = FFmpegChunkEncoder.leadInProbeArguments(url: URL(fileURLWithPath: "/in.mkv"), frameRate: 24)
+        XCTAssertEqual(value("-frames:v", in: args), "1")
+        XCTAssertEqual(value("-fps_mode", in: args), "cfr")
+        XCTAssertEqual(value("-r", in: args), "24.0")
+        XCTAssertEqual(value("-f", in: args), "null")
+    }
+
+    /// Output slot 300 shows source frame 298 when two copies lead the stream; the seek lands half a
+    /// frame before that frame's own time, never on a frame edge.
+    func testLeadInMovesSeekOntoSourceFrames() {
+        let args = FFmpegChunkEncoder.arguments(
+            job: job(fps: 24, leadIn: 0.104),
+            chunk: EncodeChunk(startFrame: 300, frameCount: 400, isLast: false),
+            level: 62, filter: nil, output: URL(fileURLWithPath: "/o.hevc"), leadInFrames: 2)
+        XCTAssertEqual(value("-ss", in: args), "12.499833")   // 0.104 + (298 - 0.5) / 24
+        XCTAssertEqual(value("-vf", in: args), "setpts=PTS-0.020833/TB")
+        XCTAssertEqual(value("-frames:v", in: args), "400")
+    }
+
+    func testChunkSourceTime() {
+        XCTAssertEqual(FFmpegChunkEncoder.sourceTime(startFrame: 0, frameRate: 24, leadIn: 0.104, leadInFrames: 2), 0)
+        XCTAssertEqual(FFmpegChunkEncoder.sourceTime(startFrame: 300, frameRate: 24, leadIn: 0, leadInFrames: 0),
+                       12.5, accuracy: 1e-9)
+        XCTAssertEqual(FFmpegChunkEncoder.sourceTime(startFrame: 300, frameRate: 24, leadIn: 0.104, leadInFrames: 2),
+                       0.104 + 298.0 / 24, accuracy: 1e-9)
     }
 
     func testSeekSeconds() {

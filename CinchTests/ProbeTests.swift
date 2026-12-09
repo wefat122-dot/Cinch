@@ -41,6 +41,27 @@ final class ProbeTests: XCTestCase {
         XCTAssertEqual(hdr.maxCllString, "1000,400")
     }
 
+    /// The video starts after the file does (audio priming, a late first frame): chunk seeks need
+    /// that gap, measured from the file's start (the earliest stream), not from 0.
+    func testVideoLeadInIsVideoStartMinusFileStart() throws {
+        let json = """
+        {"streams": [
+          {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 640, "height": 360,
+           "r_frame_rate": "24/1", "avg_frame_rate": "24/1", "pix_fmt": "yuv420p10le", "start_time": "0.083000"},
+          {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000",
+           "start_time": "-0.021000"}
+        ],
+         "format": {"duration": "20.0", "size": "1000", "format_name": "matroska,webm", "start_time": "-0.021000"}}
+        """
+        let metadata = try Probe.parse(data: Data(json.utf8))
+        XCTAssertEqual(metadata.video.leadIn, 0.104, accuracy: 1e-9)
+    }
+
+    func testVideoLeadInIsZeroWithoutStartTimes() throws {
+        let metadata = try Probe.parse(data: try loadFixture("hdr10_sample"))
+        XCTAssertEqual(metadata.video.leadIn, 0)
+    }
+
     func testHDR10DetectionClassifiesHDR10() throws {
         let data = try loadFixture("hdr10_sample")
         let metadata = try Probe.parse(data: data)

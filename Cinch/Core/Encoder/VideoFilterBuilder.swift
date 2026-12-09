@@ -17,8 +17,8 @@ enum VideoFilterBuilder {
     /// its native format. The outer `format=` keeps libx265 from downgrading to
     /// yuv420p when the `subtitles` filter chooses.
     ///
-    /// `timeOffset` is the input `-ss` of a chunk encode: ffmpeg restarts timestamps at 0 after the seek,
-    /// so `subtitles` is wrapped in `setpts` shifts that put it back on source time.
+    /// `timeOffset` is the single-run timestamp of a chunk's first frame, which the chunk encode puts
+    /// at PTS 0; `subtitles` is wrapped in `setpts` shifts that put it back on single-run time.
     static func filterChain(
         subtitlePlan: SubtitlePlan,
         scaleFilter: String?,
